@@ -34,6 +34,32 @@ Los nombres pueden repetirse entre proyectos.
 
 Sin `MULTI_PROJECT`, todo se comporta igual que el original.
 
+## Panel web (como la consola de InsForge Cloud)
+
+`https://panel.<dominio>`: login del dueño, lista de proyectos, crear y eliminar, keys, respaldos y logs.
+Al abrir un proyecto se carga su **dashboard oficial embebido, sin un segundo login** (SSO).
+
+- **SSO**: la consola firma códigos `project_authorization` de 60 s con su propia llave RSA y publica
+  `/.well-known/jwks.json`. Cada backend tiene `CLOUD_API_HOST=http://console:8080` y
+  `PROJECT_ID=<slug>`: es el mismo flujo de InsForge Cloud y no hubo que cambiar el backend. El frontend
+  reconoce como consola solo a `panel.<su propio dominio base>`.
+- **Sin comandos arbitrarios**: la consola no tiene acceso a Docker. Le pide las acciones al `agent`,
+  que solo está en la red interna `insforge-mp-ctl` (sin internet ni proyectos) y exige un token. El
+  agente acepta una lista cerrada de acciones, valida cada argumento con patrones estrictos y ejecuta
+  la CLI con `execFile` (lista de argumentos, sin shell).
+- **Protecciones**: cookie HttpOnly/Secure/SameSite=Strict, cabecera CSRF + chequeo de Origin, bloqueo
+  de 15 min tras 5 logins fallidos por IP, CSP estricta y confirmación escribiendo el nombre para
+  borrar o restaurar. Cada acción queda en `docker logs insforge-mp-console-1`.
+- **Etiquetas**: todos los contenedores llevan `com.insforge.mp.managed=true`,
+  `com.insforge.mp.project=<slug|_core>` y `com.insforge.mp.component=<api|rest|postgres|...>`.
+  Ejemplo: `docker ps --filter label=com.insforge.mp.managed=true`.
+
+```bash
+deploy/multiproject/insforge-mp panel            # URL, email y contraseña del panel
+deploy/multiproject/insforge-mp panel-password   # genera una contraseña nueva
+deploy/multiproject/test-panel.sh <slug>         # 17 pruebas: acceso, CSRF, inyección, SSO, fuerza bruta
+```
+
 ## Uso
 
 ```bash
