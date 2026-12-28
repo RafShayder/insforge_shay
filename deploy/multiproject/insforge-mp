@@ -49,7 +49,7 @@ proj() {
   local s="$1"; shift; load_core
   docker compose -f "$(pdir "$s")/compose.yml" --env-file "$CORE_ENV" --env-file "$(pdir "$s")/.env" "$@"
 }
-pg() { docker exec -i insforge-mp-postgres-1 psql -v ON_ERROR_STOP=1 -U postgres -q "$@"; }
+pg() { docker exec -i -e PGOPTIONS='-c client_min_messages=warning' insforge-mp-postgres-1 psql -v ON_ERROR_STOP=1 -U postgres -q "$@"; }
 slugs() { [[ -d "$MP_HOME/projects" ]] && find "$MP_HOME/projects" -mindepth 2 -maxdepth 2 -name .env -printf '%h\n' | xargs -rn1 basename | sort; }
 
 public_url() {
@@ -219,7 +219,7 @@ write_caddyfile() {
 cmd_proxy() {
   load_core; write_caddyfile
   if docker ps --format '{{.Names}}' | grep -qx insforge-mp-proxy-1; then
-    docker exec insforge-mp-proxy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+    docker exec insforge-mp-proxy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || die "caddy no aceptó el Caddyfile"
   fi
   echo "Proxy con $(grep -c reverse_proxy "$MP_HOME/Caddyfile") proyecto(s)."
 }
@@ -233,7 +233,7 @@ cmd_backup() {
     db="$(penv "$s" DB_NAME)"
     docker exec insforge-mp-postgres-1 pg_dump -U postgres -Fc "$db" > "$MP_HOME/backups/$s-$ts.dump"
     docker run --rm -v "insforge-${s}_storage-data:/data:ro" -v "$MP_HOME/backups:/out" alpine \
-      tar czf "/out/$s-$ts-storage.tgz" -C /data .
+      sh -c "tar czf /out/$s-$ts-storage.tgz -C /data . && chown $(id -u):$(id -g) /out/$s-$ts-storage.tgz"
     echo "respaldo $s → $MP_HOME/backups/$s-$ts.{dump,-storage.tgz}"
   done
   # Keep 14 days.
@@ -246,7 +246,8 @@ cmd_restore() {
   [[ "$ok" == "$s" ]] || die "cancelado"
   local db; db="$(penv "$s" DB_NAME)"
   proj "$s" stop
-  docker exec -i insforge-mp-postgres-1 pg_restore -U postgres -d "$db" --clean --if-exists --no-owner --role="$db" < "$file" || true
+  docker exec -i insforge-mp-postgres-1 pg_restore -U postgres -d "$db" --clean --if-exists --no-owner --role="$db" < "$file" 2>&1 \
+    | grep -v 'transaction_timeout\|errors ignored on restore: 1$' || true
   proj "$s" start
   echo "Restaurado. Revisa: insforge-mp logs $s"
 }
