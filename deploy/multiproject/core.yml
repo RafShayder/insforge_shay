@@ -1,0 +1,93 @@
+# multiproject: services shared by every project. Started by `insforge-mp init`.
+#   postgres  one cluster, one database + login role per project, pg_cron in `postgres`
+#   deno      one functions runtime for all projects (MULTI_PROJECT=true)
+#   proxy     Caddy, routes <slug>.<domain> to that project's backend
+# Per-project services (backend + PostgREST) live in project.template.yml.
+name: insforge-mp
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-ghcr.io/insforge/postgres:v15.13.4}
+    restart: unless-stopped
+    command: >
+      postgres -c config_file=/etc/postgresql/postgresql.conf
+      -c cron.database_name=postgres
+      -c max_connections=${PG_MAX_CONNECTIONS:-400}
+      -c shared_buffers=${PG_SHARED_BUFFERS:-256MB}
+    shm_size: 256mb
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?run insforge-mp init}
+      - POSTGRES_DB=postgres
+      - PGDATA=/var/lib/postgresql/data/pgdata
+      - DENO_DB_PASSWORD=${DENO_DB_PASSWORD:?run insforge-mp init}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ../docker-init/db/db-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro,z
+      - ./sql/cluster-init.sh:/docker-entrypoint-initdb.d/02-multiproject.sh:ro,z
+      - ../docker-init/db/postgresql.conf:/etc/postgresql/postgresql.conf:ro,z
+      - ./sql:/multiproject-sql:ro,z
+    ports:
+      # Only on loopback: reach it with an SSH tunnel.
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
+    networks: [mp]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  deno:
+    image: ${DENO_IMAGE:-denoland/deno:alpine-2.0.6}
+    restart: unless-stopped
+    working_dir: /app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - PORT=7133
+      - MULTI_PROJECT=true
+      - DENO_ENV=production
+      - DENO_DIR=/deno-dir
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=deno_reader
+      - POSTGRES_PASSWORD=${DENO_DB_PASSWORD}
+      - WORKER_TIMEOUT_MS=${WORKER_TIMEOUT_MS:-60000}
+    volumes:
+      - ../../functions:/app/functions:ro,z
+      - deno_cache:/deno-dir
+    command: >
+      sh -c "
+        deno cache --no-lock functions/server.ts &&
+        deno run --no-lock --unstable-worker-options --allow-net --allow-env --allow-read=./functions/worker-template.js functions/server.ts
+      "
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:7133/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [mp]
+
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:${HTTP_PORT:-80}"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ${MP_HOME}/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [mp]
+
+volumes:
+  postgres-data:
+  deno_cache:
+  caddy-data:
+  caddy-config:
+
+networks:
+  mp:
+    name: insforge-mp

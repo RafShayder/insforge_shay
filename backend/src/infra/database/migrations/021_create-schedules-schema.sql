@@ -17,8 +17,16 @@ CREATE SCHEMA IF NOT EXISTS schedules;
 -- EXTENSIONS
 -- ============================================================================
 
--- Enable pg_cron extension for scheduling tasks
-CREATE EXTENSION IF NOT EXISTS pg_cron;
+-- Enable pg_cron extension for scheduling tasks.
+-- multiproject: pg_cron lives in one database per cluster. Project databases
+-- get a `cron` bridge schema (deploy/multiproject/sql/project-init.sql) that
+-- forwards to it, so only create the extension when no `cron` schema exists.
+DO $$
+BEGIN
+  IF to_regnamespace('cron') IS NULL THEN
+    CREATE EXTENSION IF NOT EXISTS pg_cron;
+  END IF;
+END $$;
 
 -- Enable http extension for network operations
 CREATE EXTENSION IF NOT EXISTS http;

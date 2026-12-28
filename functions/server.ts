@@ -77,9 +77,59 @@ const dbConfig = {
   port: parseInt(Deno.env.get('POSTGRES_PORT') || '5432', 10),
 };
 
+// multiproject: one runtime serves several projects. Each project's backend
+// points DENO_RUNTIME_URL at /t/<database>.<token>; the token must match the
+// `mp.deno_token` setting of that database (ALTER DATABASE ... SET), and the
+// secrets are decrypted with that database's `app.encryption_key`.
+const MULTI_PROJECT = ['1', 'true', 'yes', 'on'].includes(
+  (Deno.env.get('MULTI_PROJECT') ?? '').toLowerCase()
+);
+
+interface Tenant {
+  db: typeof dbConfig;
+  encryptionKey: string | undefined;
+}
+
+const defaultTenant: Tenant = {
+  db: dbConfig,
+  encryptionKey: Deno.env.get('ENCRYPTION_KEY') || Deno.env.get('JWT_SECRET'),
+};
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const ea = new TextEncoder().encode(a);
+  const eb = new TextEncoder().encode(b);
+  let diff = ea.length ^ eb.length;
+  for (let i = 0; i < Math.max(ea.length, eb.length); i++) {
+    diff |= (ea[i] ?? 0) ^ (eb[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+// Resolve /t/<database>.<token> to a tenant, or null if it does not check out.
+async function resolveTenant(database: string, token: string): Promise<Tenant | null> {
+  const db = { ...dbConfig, database };
+  const client = new Client(db);
+  try {
+    await client.connect();
+    const result = await client.queryObject<{ token: string | null; key: string | null }>`
+      SELECT current_setting('mp.deno_token', true) AS token,
+             current_setting('app.encryption_key', true) AS key
+    `;
+    const row = result.rows[0];
+    if (!row?.token || !timingSafeEqual(row.token, token)) {
+      return null;
+    }
+    return { db, encryptionKey: row.key || undefined };
+  } catch (_error) {
+    return null;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
 // Get function code from database
-async function getFunctionCode(slug: string): Promise<string | null> {
-  const client = new Client(dbConfig);
+async function getFunctionCode(slug: string, tenant: Tenant = defaultTenant): Promise<string | null> {
+  const client = new Client(tenant.db);
 
   try {
     await client.connect();
@@ -103,14 +153,14 @@ async function getFunctionCode(slug: string): Promise<string | null> {
 }
 
 // Get all secrets from main secrets table and decrypt them
-async function getFunctionSecrets(): Promise<Record<string, string>> {
-  const client = new Client(dbConfig);
+async function getFunctionSecrets(tenant: Tenant = defaultTenant): Promise<Record<string, string>> {
+  const client = new Client(tenant.db);
 
   try {
     await client.connect();
 
-    // Get the encryption key from environment
-    const encryptionKey = Deno.env.get('ENCRYPTION_KEY') || Deno.env.get('JWT_SECRET');
+    // Get the encryption key (per project in multiproject mode)
+    const encryptionKey = tenant.encryptionKey;
     if (!encryptionKey) {
       console.error('No encryption key available for decrypting secrets');
       return {};
@@ -149,12 +199,16 @@ async function getFunctionSecrets(): Promise<Record<string, string>> {
 }
 
 // Execute function in isolated worker
-async function executeInWorker(code: string, request: Request): Promise<Response> {
+async function executeInWorker(
+  code: string,
+  request: Request,
+  tenant: Tenant = defaultTenant
+): Promise<Response> {
   // Get worker template
   const template = await getWorkerTemplateCode();
 
   // Fetch all function secrets
-  const secrets = await getFunctionSecrets();
+  const secrets = await getFunctionSecrets(tenant);
 
   // Create blob for worker
   const workerBlob = new Blob([template], { type: 'application/javascript' });
@@ -249,7 +303,29 @@ async function executeInWorker(code: string, request: Request): Promise<Response
 
 Deno.serve({ hostname, port }, async (req: Request) => {
   const url = new URL(req.url);
-  const pathname = url.pathname;
+  let pathname = url.pathname;
+  let tenant: Tenant = defaultTenant;
+
+  if (MULTI_PROJECT) {
+    // Only /health and /t/<database>.<token>/... are served in this mode.
+    const m = pathname.match(/^\/t\/([a-z][a-z0-9_]{0,62})\.([A-Za-z0-9_-]{16,128})(\/.*)?$/);
+    if (pathname !== '/health') {
+      if (!m) {
+        return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+      }
+      pathname = m[3] ?? '/';
+      if (pathname !== '/health') {
+        const resolved = await resolveTenant(m[1], m[2]);
+        if (!resolved) {
+          return new Response(JSON.stringify({ error: 'Function not found or not active' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        tenant = resolved;
+      }
+    }
+  }
 
   // Health check
   if (pathname === '/health') {
@@ -274,7 +350,7 @@ Deno.serve({ hostname, port }, async (req: Request) => {
     const startTime = Date.now();
 
     // Get function code from database
-    const code = await getFunctionCode(slug);
+    const code = await getFunctionCode(slug, tenant);
 
     if (!code) {
       return new Response(JSON.stringify({ error: 'Function not found or not active' }), {
@@ -285,7 +361,7 @@ Deno.serve({ hostname, port }, async (req: Request) => {
 
     // Execute in worker with original request
     try {
-      const response = await executeInWorker(code, req);
+      const response = await executeInWorker(code, req, tenant);
       const duration = Date.now() - startTime;
 
       // Log completed invocations only
@@ -327,8 +403,8 @@ Deno.serve({ hostname, port }, async (req: Request) => {
         version: Deno.version,
         env: Deno.env.get('DENO_ENV') || 'production',
         database: {
-          host: dbConfig.hostname,
-          database: dbConfig.database,
+          host: tenant.db.hostname,
+          database: tenant.db.database,
         },
       }),
       {

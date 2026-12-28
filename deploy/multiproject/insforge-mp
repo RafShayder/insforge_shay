@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# insforge-mp: many InsForge projects on one server, sharing one Postgres, one
+# Deno runtime and one proxy. Each project keeps its own database, login role,
+# secrets, API keys, storage volume, backend and PostgREST.
+#
+#   insforge-mp init                 create MP_HOME and start the shared services
+#   insforge-mp build                build the backend image from this repo
+#   insforge-mp new <slug>           create a project (database, role, keys) and start it
+#   insforge-mp list                 projects, URL and status
+#   insforge-mp keys <slug>          URL, admin login, API key (secret) and anon key
+#   insforge-mp up|down|restart <slug>
+#   insforge-mp logs <slug> [api|rest]
+#   insforge-mp psql <slug> [args]   psql into the project's database
+#   insforge-mp backup <slug>|--all  pg_dump + storage tarball into MP_HOME/backups
+#   insforge-mp restore <slug> <file.dump>
+#   insforge-mp upgrade              rebuild the image and recreate every project
+#   insforge-mp proxy                regenerate the Caddyfile and reload the proxy
+#   insforge-mp stats                memory/CPU of every container
+#   insforge-mp destroy <slug>       delete a project and ALL its data (asks first)
+#
+# Settings (environment, saved by `init` into MP_HOME/core.env):
+#   MP_HOME     data folder (default ~/insforge-mp)
+#   MP_DOMAIN   base domain: projects at https://<slug>.<domain> with automatic TLS.
+#               Without it: http://<slug>.localhost:<HTTP_PORT> (local testing).
+#   HTTP_PORT   proxy HTTP port (default 80; use e.g. 8080 locally)
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+MPDIR="$REPO/deploy/multiproject"
+MP_HOME="${MP_HOME:-$HOME/insforge-mp}"
+CORE_ENV="$MP_HOME/core.env"
+
+die() { echo "error: $*" >&2; exit 1; }
+rand() { openssl rand -hex "$1"; }
+need_slug() { [[ "${1:-}" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "slug inválido '${1:-}': minúsculas, números y guiones, 2-31 caracteres"; }
+pdir() { echo "$MP_HOME/projects/$1"; }
+exists() { [[ -f "$(pdir "$1")/.env" ]]; }
+dbname() { echo "p_${1//-/_}"; }
+envget() { grep -E "^$2=" "$1" | head -1 | cut -d= -f2-; }
+penv() { envget "$(pdir "$1")/.env" "$2"; }
+load_core() {
+  [[ -f "$CORE_ENV" ]] || die "falta $CORE_ENV: corre 'insforge-mp init'"
+  set -a; # shellcheck disable=SC1090
+  . "$CORE_ENV"; set +a
+  export MP_HOME
+}
+core() { load_core; docker compose -f "$MPDIR/core.yml" --env-file "$CORE_ENV" "$@"; }
+proj() {
+  local s="$1"; shift; load_core
+  docker compose -f "$(pdir "$s")/compose.yml" --env-file "$CORE_ENV" --env-file "$(pdir "$s")/.env" "$@"
+}
+pg() { docker exec -i insforge-mp-postgres-1 psql -v ON_ERROR_STOP=1 -U postgres -q "$@"; }
+slugs() { [[ -d "$MP_HOME/projects" ]] && find "$MP_HOME/projects" -mindepth 2 -maxdepth 2 -name .env -printf '%h\n' | xargs -rn1 basename | sort; }
+
+public_url() {
+  if [[ -n "${MP_DOMAIN:-}" ]]; then echo "https://$1.$MP_DOMAIN"
+  else echo "http://$1.localhost:${HTTP_PORT:-80}"; fi
+}
+
+wait_pg() {
+  local i; for i in $(seq 1 60); do
+    docker exec insforge-mp-postgres-1 pg_isready -U postgres -q 2>/dev/null && return 0; sleep 2
+  done; die "Postgres no respondió"
+}
+
+# Health check from inside the backend container (projects publish no ports).
+api_healthy() {
+  proj "$1" exec -T "$1-api" node -e \
+    "fetch('http://127.0.0.1:7130/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" \
+    >/dev/null 2>&1
+}
+
+cmd_init() {
+  mkdir -p "$MP_HOME/projects" "$MP_HOME/backups"
+  chmod 700 "$MP_HOME"
+  if [[ ! -f "$CORE_ENV" ]]; then
+    umask 077
+    cat > "$CORE_ENV" <<EOF
+# insforge-mp core settings — generated $(date -Iseconds). Do NOT commit.
+MP_DOMAIN=${MP_DOMAIN:-}
+HTTP_PORT=${HTTP_PORT:-80}
+HTTPS_PORT=${HTTPS_PORT:-443}
+POSTGRES_PASSWORD=$(rand 24)
+DENO_DB_PASSWORD=$(rand 24)
+BACKEND_IMAGE=${BACKEND_IMAGE:-}
+EOF
+    echo "Creado $CORE_ENV"
+  fi
+  [[ -f "$MP_HOME/Caddyfile" ]] || write_caddyfile
+  core up -d
+  wait_pg
+  echo "Servicios compartidos arriba (postgres, deno, proxy)."
+  load_core
+  [[ -n "${BACKEND_IMAGE:-}" ]] || echo "Siguiente paso: insforge-mp build"
+}
+
+cmd_build() {
+  load_core
+  local tag; tag="insforge-mp/backend:$(git -C "$REPO" rev-parse --short HEAD)"
+  git -C "$REPO" diff --quiet || tag="$tag-dirty"
+  docker build -t "$tag" -f "$REPO/Dockerfile" "$REPO"
+  sed -i "s|^BACKEND_IMAGE=.*|BACKEND_IMAGE=$tag|" "$CORE_ENV"
+  echo "Imagen $tag lista (guardada en core.env)."
+}
+
+cmd_new() {
+  local slug="$1"; need_slug "$slug"; load_core
+  [[ -n "${BACKEND_IMAGE:-}" ]] || die "no hay imagen del backend: corre 'insforge-mp build'"
+  exists "$slug" && die "el proyecto '$slug' ya existe"
+  local db; db="$(dbname "$slug")"
+  local d; d="$(pdir "$slug")"; mkdir -p "$d"
+  local role_pw jwt enc deno_token
+  role_pw="$(rand 24)"; jwt="$(rand 32)"; enc="$(rand 32)"; deno_token="$(rand 24)"
+
+  echo "→ base $db y rol"
+  pg -d postgres <<SQL
+CREATE ROLE $db LOGIN SUPERUSER PASSWORD '$role_pw';
+CREATE DATABASE $db OWNER $db;
+REVOKE CONNECT ON DATABASE $db FROM PUBLIC;
+GRANT CONNECT ON DATABASE $db TO $db, deno_reader;
+ALTER DATABASE $db SET app.encryption_key = '$enc';
+ALTER DATABASE $db SET mp.deno_token = '$deno_token';
+SQL
+  # Same grants and event triggers a single-project install gets at initdb,
+  # minus CREATE ROLE (roles are cluster-wide and already exist).
+  sed '/^CREATE ROLE/d' "$REPO/deploy/docker-init/db/db-init.sql" | pg -d "$db" >/dev/null
+  pg -d "$db" < "$MPDIR/sql/project-init.sql" >/dev/null
+
+  sed "s/__SLUG__/$slug/g" "$MPDIR/project.template.yml" > "$d/compose.yml"
+  umask 077
+  cat > "$d/.env" <<EOF
+# Proyecto $slug — generado $(date -Iseconds). NO versionar.
+SLUG=$slug
+API_BASE_URL=$(public_url "$slug")
+DB_NAME=$db
+DB_ROLE=$db
+DB_PASSWORD=$role_pw
+JWT_SECRET=$jwt
+ENCRYPTION_KEY=$enc
+DENO_TOKEN=$deno_token
+ADMIN_EMAIL=admin@$slug.local
+ADMIN_PASSWORD=$(rand 12)
+ACCESS_API_KEY=ik_$(rand 32)
+ACCESS_ANON_KEY=anon_$(rand 32)
+EOF
+  echo "→ levantando backend y PostgREST (la primera vez corre las migraciones)"
+  cmd_up "$slug"
+  cmd_proxy >/dev/null
+  echo
+  cmd_keys "$slug"
+}
+
+cmd_up() {
+  local slug="$1"; exists "$slug" || die "no existe '$slug'"
+  proj "$slug" up -d
+  echo -n "Esperando a $slug "
+  local i; for i in $(seq 1 120); do
+    if api_healthy "$slug"; then echo " listo"; return 0; fi
+    echo -n "."; sleep 2
+  done
+  echo; die "no respondió /api/health; revisa: insforge-mp logs $slug"
+}
+
+cmd_down() { exists "$1" || die "no existe '$1'"; proj "$1" down; }
+cmd_restart() { exists "$1" || die "no existe '$1'"; proj "$1" restart; }
+
+cmd_logs() {
+  local slug="$1" which="${2:-api}"; exists "$slug" || die "no existe '$slug'"
+  proj "$slug" logs --tail 200 "$slug-$which"
+}
+
+cmd_list() {
+  load_core
+  printf '%-18s %-14s %-48s %s\n' PROYECTO BASE URL ESTADO
+  local s st
+  for s in $(slugs); do
+    if api_healthy "$s"; then st=ok; else st=caído; fi
+    printf '%-18s %-14s %-48s %s\n' "$s" "$(penv "$s" DB_NAME)" "$(penv "$s" API_BASE_URL)" "$st"
+  done
+}
+
+cmd_keys() {
+  local s="$1"; exists "$s" || die "no existe '$s'"
+  cat <<EOF
+Proyecto:     $s
+URL:          $(penv "$s" API_BASE_URL)
+Dashboard:    $(penv "$s" API_BASE_URL)/dashboard
+Admin:        $(penv "$s" ADMIN_EMAIL) / $(penv "$s" ADMIN_PASSWORD)
+API key:      $(penv "$s" ACCESS_API_KEY)     (secreta: CLI / servidor)
+Anon key:     $(penv "$s" ACCESS_ANON_KEY)     (pública: frontend)
+Enlazar CLI:  npx -y @insforge/cli link --api-base-url $(penv "$s" API_BASE_URL) --api-key <API key> -y
+EOF
+}
+
+cmd_psql() { local s="$1"; shift; exists "$s" || die "no existe '$s'"; docker exec -it insforge-mp-postgres-1 psql -U postgres -d "$(penv "$s" DB_NAME)" "$@"; }
+
+write_caddyfile() {
+  local f="$MP_HOME/Caddyfile" s
+  {
+    echo "# Generado por insforge-mp: un bloque por proyecto."
+    if [[ -z "${MP_DOMAIN:-}" ]]; then printf '{\n  auto_https off\n}\n'; fi
+    local n=0
+    for s in $(slugs); do
+      n=$((n + 1))
+      if [[ -n "${MP_DOMAIN:-}" ]]; then echo "$s.$MP_DOMAIN {"
+      else echo "http://$s.localhost:${HTTP_PORT:-80} {"; fi
+      echo "  reverse_proxy $s-api:7130"
+      echo "}"
+    done
+    if [[ $n -eq 0 ]]; then
+      echo ":${HTTP_PORT:-80} {"
+      echo "  respond \"insforge-mp: sin proyectos\" 404"
+      echo "}"
+    fi
+  } > "$f"
+}
+
+cmd_proxy() {
+  load_core; write_caddyfile
+  if docker ps --format '{{.Names}}' | grep -qx insforge-mp-proxy-1; then
+    docker exec insforge-mp-proxy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+  fi
+  echo "Proxy con $(grep -c reverse_proxy "$MP_HOME/Caddyfile") proyecto(s)."
+}
+
+cmd_backup() {
+  load_core; mkdir -p "$MP_HOME/backups"
+  local list ts s db
+  if [[ "${1:-}" == "--all" ]]; then list="$(slugs)"; else exists "${1:-}" || die "no existe '${1:-}'"; list="$1"; fi
+  ts="$(date +%Y%m%d-%H%M%S)"
+  for s in $list; do
+    db="$(penv "$s" DB_NAME)"
+    docker exec insforge-mp-postgres-1 pg_dump -U postgres -Fc "$db" > "$MP_HOME/backups/$s-$ts.dump"
+    docker run --rm -v "insforge-${s}_storage-data:/data:ro" -v "$MP_HOME/backups:/out" alpine \
+      tar czf "/out/$s-$ts-storage.tgz" -C /data .
+    echo "respaldo $s → $MP_HOME/backups/$s-$ts.{dump,-storage.tgz}"
+  done
+  # Keep 14 days.
+  find "$MP_HOME/backups" -type f -mtime +14 -delete
+}
+
+cmd_restore() {
+  local s="$1" file="${2:-}"; exists "$s" || die "no existe '$s'"; [[ -f "$file" ]] || die "no existe el archivo '$file'"
+  read -r -p "Esto REEMPLAZA la base de '$s' con $file. Escribe el slug para confirmar: " ok
+  [[ "$ok" == "$s" ]] || die "cancelado"
+  local db; db="$(penv "$s" DB_NAME)"
+  proj "$s" stop
+  docker exec -i insforge-mp-postgres-1 pg_restore -U postgres -d "$db" --clean --if-exists --no-owner --role="$db" < "$file" || true
+  proj "$s" start
+  echo "Restaurado. Revisa: insforge-mp logs $s"
+}
+
+cmd_upgrade() {
+  cmd_build
+  local s; for s in $(slugs); do echo "→ $s"; proj "$s" up -d; done
+  echo "Proyectos recreados con la imagen nueva (cada uno corre sus migraciones al arrancar)."
+}
+
+cmd_stats() {
+  docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}' \
+    | { read -r h; echo "$h"; grep -E 'insforge-' | sort; }
+}
+
+cmd_destroy() {
+  local s="$1"; exists "$s" || die "no existe '$s'"
+  read -r -p "Esto BORRA la base, los archivos y las keys de '$s'. Escribe el slug para confirmar: " ok
+  [[ "$ok" == "$s" ]] || die "cancelado"
+  local db; db="$(penv "$s" DB_NAME)"
+  proj "$s" down -v
+  pg -d postgres <<SQL
+SELECT cron.unschedule(jobid) FROM cron.job WHERE database = '$db';
+DROP DATABASE IF EXISTS $db WITH (FORCE);
+DROP ROLE IF EXISTS $db;
+SQL
+  rm -rf "$(pdir "$s")"
+  cmd_proxy >/dev/null
+  echo "Proyecto '$s' eliminado."
+}
+
+case "${1:-}" in
+  init)    cmd_init ;;
+  build)   cmd_build ;;
+  new)     cmd_new "${2:-}" ;;
+  list|ls) cmd_list ;;
+  keys)    cmd_keys "${2:-}" ;;
+  up)      cmd_up "${2:-}" ;;
+  down)    cmd_down "${2:-}" ;;
+  restart) cmd_restart "${2:-}" ;;
+  logs)    shift; cmd_logs "$@" ;;
+  psql)    shift; cmd_psql "$@" ;;
+  backup)  cmd_backup "${2:-}" ;;
+  restore) cmd_restore "${2:-}" "${3:-}" ;;
+  upgrade) cmd_upgrade ;;
+  proxy)   cmd_proxy ;;
+  stats)   cmd_stats ;;
+  destroy) cmd_destroy "${2:-}" ;;
+  *) sed -n '2,24p' "$0"; exit 1 ;;
+esac

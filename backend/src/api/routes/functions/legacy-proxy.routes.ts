@@ -56,7 +56,11 @@ export async function handleLegacyFunctionProxy(req: Request, res: Response): Pr
       localRuntime;
 
     // Build target URL with query string
-    const targetUrl = new URL(`/${slug}`, baseUrl);
+    // Keep any base path (multiproject: http://deno:7133/t/<db>.<token>) so a
+    // single shared runtime can serve several projects. Without a path this is
+    // the same `/<slug>` as before.
+    const basePath = new URL(baseUrl).pathname.replace(/\/+$/, '');
+    const targetUrl = new URL(`${basePath}/${slug}`, baseUrl);
     const runtimeOrigin = new URL(baseUrl).origin;
 
     // The request must stay on the functions runtime host.
