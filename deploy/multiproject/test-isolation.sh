@@ -12,8 +12,8 @@ ok()  { echo "  PASS  $*"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $*"; fail=$((fail + 1)); }
 
 # curl to a project's public URL; locally *.localhost resolves to 127.0.0.1.
-call() { # slug method path [json] [extra curl args...]
-  local s="$1" m="$2" p="$3" d="${4:-}"; shift 4 2>/dev/null || shift 3
+call() { # slug method path json|'' [extra curl args...]
+  local s="$1" m="$2" p="$3" d="$4"; shift 4
   local url; url="$(penv "$s" API_BASE_URL)"
   local host; host="$(sed -E 's#https?://([^/:]+).*#\1#' <<<"$url")"
   local args=(-sS -m 30 -X "$m" "$url$p" -H 'Content-Type: application/json')
@@ -30,8 +30,8 @@ for s in "$A" "$B"; do
     "{\"query\":\"CREATE TABLE IF NOT EXISTS public.mp_notes(id serial primary key, body text); GRANT SELECT ON public.mp_notes TO anon; INSERT INTO public.mp_notes(body) VALUES ('soy $s'); NOTIFY pgrst, 'reload schema';\"}" >/dev/null
 done
 sleep 2
-ra="$(anon "$A" GET '/api/database/records/mp_notes?select=body')"
-rb="$(anon "$B" GET '/api/database/records/mp_notes?select=body')"
+ra="$(anon "$A" GET '/api/database/records/mp_notes?select=body' '')"
+rb="$(anon "$B" GET '/api/database/records/mp_notes?select=body' '')"
 [[ "$ra" == *"soy $A"* && "$ra" != *"soy $B"* ]] && ok "$A solo ve sus filas" || bad "$A ve: $ra"
 [[ "$rb" == *"soy $B"* && "$rb" != *"soy $A"* ]] && ok "$B solo ve sus filas" || bad "$B ve: $rb"
 
@@ -61,7 +61,7 @@ for s in "$A" "$B"; do
   admin "$s" POST /api/secrets "{\"key\":\"MP_GREETING\",\"value\":\"hola desde $s\"}" >/dev/null
   admin "$s" POST /api/functions "{\"name\":\"mp-hello\",\"slug\":\"mp-hello\",\"code\":\"$fn\",\"status\":\"active\"}" >/dev/null
 done
-fa="$(call "$A" GET /functions/mp-hello)"; fb="$(call "$B" GET /functions/mp-hello)"
+fa="$(call "$A" GET /functions/mp-hello '')"; fb="$(call "$B" GET /functions/mp-hello '')"
 [[ "$fa" == *"hola desde $A"* ]] && ok "función de $A usa su secreto" || bad "función de $A → $fa"
 [[ "$fb" == *"hola desde $B"* ]] && ok "función de $B usa su secreto" || bad "función de $B → $fb"
 
