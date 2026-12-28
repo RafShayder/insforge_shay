@@ -99,7 +99,7 @@ cmd_build() {
   load_core
   local tag; tag="insforge-mp/backend:$(git -C "$REPO" rev-parse --short HEAD)"
   git -C "$REPO" diff --quiet || tag="$tag-dirty"
-  docker build -t "$tag" -f "$REPO/Dockerfile" "$REPO"
+  docker build --target runner -t "$tag" -f "$REPO/Dockerfile" "$REPO"
   sed -i "s|^BACKEND_IMAGE=.*|BACKEND_IMAGE=$tag|" "$CORE_ENV"
   echo "Imagen $tag lista (guardada en core.env)."
 }
