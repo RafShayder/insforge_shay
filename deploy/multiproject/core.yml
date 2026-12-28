@@ -30,6 +30,10 @@ services:
     ports:
       # Only on loopback: reach it with an SSH tunnel.
       - "127.0.0.1:${PG_PORT:-5432}:5432"
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "_core"
+      com.insforge.mp.component: "postgres"
     networks: [mp]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
@@ -68,6 +72,10 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "_core"
+      com.insforge.mp.component: "deno"
     networks: [mp]
 
   proxy:
@@ -80,14 +88,72 @@ services:
       - ${MP_HOME}/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "_core"
+      com.insforge.mp.component: "proxy"
     networks: [mp]
+
+  # Web panel (https://panel.<domain>): login, project list, SSO into each
+  # project's dashboard. It has NO Docker access; it asks the agent.
+  console:
+    build: ./console
+    image: insforge-mp/console:local
+    restart: unless-stopped
+    command: ["node", "console.mjs"]
+    environment:
+      - MP_DOMAIN=${MP_DOMAIN:-}
+      - HTTP_PORT=${HTTP_PORT:-80}
+      - CONSOLE_ADMIN_EMAIL=${CONSOLE_ADMIN_EMAIL:?run insforge-mp init}
+      - CONSOLE_ADMIN_PASSWORD=${CONSOLE_ADMIN_PASSWORD:?run insforge-mp init}
+      - CONSOLE_SESSION_SECRET=${CONSOLE_SESSION_SECRET:?run insforge-mp init}
+      - AGENT_URL=http://agent:9100
+      - AGENT_TOKEN=${AGENT_TOKEN:?run insforge-mp init}
+    volumes:
+      - console-data:/data
+    mem_limit: 128m
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "_core"
+      com.insforge.mp.component: "console"
+    networks: [mp, ctl]
+
+  # The only piece with the Docker socket. Reachable only from the console on
+  # the internal `insforge-mp-ctl` network (no internet, no projects), it runs a
+  # fixed list of insforge-mp actions with validated arguments, never a shell.
+  agent:
+    image: insforge-mp/console:local
+    restart: unless-stopped
+    command: ["node", "agent.mjs"]
+    user: "${MP_UID:-1000}:${MP_DOCKER_GID:-999}"
+    environment:
+      - MP_HOME=${MP_HOME}
+      - MP_REPO=${MP_REPO}
+      - AGENT_TOKEN=${AGENT_TOKEN}
+      - HOME=/tmp
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same paths as on the host: compose resolves bind mounts on the host.
+      - ${MP_REPO}:${MP_REPO}
+      - ${MP_HOME}:${MP_HOME}
+    mem_limit: 256m
+    depends_on: [console]
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "_core"
+      com.insforge.mp.component: "agent"
+    networks: [ctl]
 
 volumes:
   postgres-data:
   deno_cache:
   caddy-data:
   caddy-config:
+  console-data:
 
 networks:
   mp:
     name: insforge-mp
+  ctl:
+    name: insforge-mp-ctl
+    internal: true

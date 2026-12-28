@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InsForge · Panel</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <!-- Login -->
+  <section id="view-login" class="view login" hidden>
+    <form id="login-form" class="card login-card" autocomplete="on">
+      <div class="brand"><span class="logo">◆</span> InsForge <span class="muted">Panel</span></div>
+      <label>Email<input name="email" type="email" required autocomplete="username"></label>
+      <label>Contraseña<input name="password" type="password" required autocomplete="current-password"></label>
+      <p id="login-error" class="error" hidden></p>
+      <button class="primary" type="submit">Entrar</button>
+    </form>
+  </section>
+
+  <!-- Shell -->
+  <header id="topbar" class="topbar" hidden>
+    <a href="#/" class="brand"><span class="logo">◆</span> InsForge <span class="muted">Panel</span></a>
+    <div class="spacer"></div>
+    <span id="me" class="muted"></span>
+    <button id="logout" class="ghost">Salir</button>
+  </header>
+
+  <!-- Project list -->
+  <main id="view-projects" class="view page" hidden>
+    <div class="page-head">
+      <div>
+        <h1>Proyectos</h1>
+        <p class="muted">Cada proyecto tiene su base de datos, usuarios, storage, funciones y keys propias.</p>
+      </div>
+      <button id="new-project" class="primary">+ Nuevo proyecto</button>
+    </div>
+    <div id="project-grid" class="grid"></div>
+    <p id="projects-empty" class="empty" hidden>Todavía no hay proyectos. Crea el primero.</p>
+    <details class="core">
+      <summary>Servicios compartidos</summary>
+      <table id="core-table" class="table"></table>
+    </details>
+  </main>
+
+  <!-- Project -->
+  <main id="view-project" class="view project" hidden>
+    <div class="project-bar">
+      <a href="#/" class="ghost back">← Proyectos</a>
+      <h2 id="p-name"></h2>
+      <span id="p-state" class="badge"></span>
+      <nav id="tabs" class="tabs">
+        <a data-tab="dashboard">Dashboard</a>
+        <a data-tab="connect">Conexión</a>
+        <a data-tab="backups">Respaldos</a>
+        <a data-tab="logs">Logs</a>
+        <a data-tab="settings">Ajustes</a>
+      </nav>
+      <div class="spacer"></div>
+      <a id="p-open" class="ghost" target="_blank" rel="noopener">Abrir en pestaña ↗</a>
+    </div>
+
+    <div id="tab-dashboard" class="tab tab-full">
+      <iframe id="dash" title="Dashboard del proyecto" allow="clipboard-write"></iframe>
+    </div>
+
+    <div id="tab-connect" class="tab page" hidden>
+      <div class="card">
+        <h3>Conexión</h3>
+        <dl id="keys" class="keys"></dl>
+        <h4>Enlazar un repo con el CLI de InsForge</h4>
+        <pre id="cli-cmd" class="code"></pre>
+      </div>
+    </div>
+
+    <div id="tab-backups" class="tab page" hidden>
+      <div class="card">
+        <div class="row"><h3>Respaldos</h3><div class="spacer"></div><button id="backup-create" class="primary">Crear respaldo</button></div>
+        <p class="muted">Base de datos (pg_dump) + archivos de storage. Se guardan 14 días; además hay un respaldo automático diario.</p>
+        <table id="backup-table" class="table"></table>
+      </div>
+    </div>
+
+    <div id="tab-logs" class="tab page" hidden>
+      <div class="card">
+        <div class="row">
+          <h3>Logs</h3>
+          <div class="spacer"></div>
+          <select id="log-component"><option value="api">Backend</option><option value="rest">PostgREST</option></select>
+          <button id="log-refresh" class="ghost">Actualizar</button>
+        </div>
+        <pre id="logs" class="code logs"></pre>
+      </div>
+    </div>
+
+    <div id="tab-settings" class="tab page" hidden>
+      <div class="card">
+        <h3>Nombre</h3>
+        <form id="rename-form" class="row"><input id="rename-input" maxlength="60" required><button class="ghost" type="submit">Guardar</button></form>
+      </div>
+      <div class="card">
+        <h3>Estado</h3>
+        <div class="row">
+          <button data-action="start" class="ghost">Iniciar</button>
+          <button data-action="restart" class="ghost">Reiniciar</button>
+          <button data-action="stop" class="ghost">Detener</button>
+        </div>
+      </div>
+      <div class="card danger-zone">
+        <h3>Eliminar proyecto</h3>
+        <p>Borra la base de datos, los archivos, las funciones y las keys. No se puede deshacer (los respaldos se conservan hasta que expiren).</p>
+        <button id="delete-project" class="danger">Eliminar proyecto…</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- New project dialog -->
+  <dialog id="dlg-new" class="dialog">
+    <form id="new-form" method="dialog">
+      <h3>Nuevo proyecto</h3>
+      <label>Nombre<input id="new-name" maxlength="60" required placeholder="Clínica Norte"></label>
+      <label>Identificador (subdominio)
+        <input id="new-slug" required pattern="[a-z][a-z0-9-]{1,30}" placeholder="clinica-norte">
+      </label>
+      <p class="muted small">URL: <span id="new-url"></span></p>
+      <p id="new-error" class="error" hidden></p>
+      <div class="row end">
+        <button type="button" id="new-cancel" class="ghost">Cancelar</button>
+        <button type="submit" id="new-submit" class="primary">Crear</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Confirm dialog -->
+  <dialog id="dlg-confirm" class="dialog">
+    <form id="confirm-form" method="dialog">
+      <h3 id="confirm-title"></h3>
+      <p id="confirm-text"></p>
+      <label id="confirm-type-label" hidden>Escribe <b id="confirm-expected"></b> para confirmar<input id="confirm-input" autocomplete="off"></label>
+      <div class="row end">
+        <button type="button" id="confirm-cancel" class="ghost">Cancelar</button>
+        <button type="submit" id="confirm-ok" class="danger">Confirmar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <div id="busy" class="busy" hidden><div class="spinner"></div><p id="busy-text"></p></div>
+</body>
+</html>

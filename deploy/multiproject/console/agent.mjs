@@ -1,0 +1,362 @@
+// insforge-mp agent: the only process with the Docker socket.
+//
+// It is reachable only from the console, on the internal `insforge-mp-ctl`
+// network, and only with AGENT_TOKEN. It does NOT run arbitrary commands: every
+// route maps to one fixed insforge-mp action, arguments are validated against
+// strict patterns, and processes are started with execFile (argv array, no
+// shell), so nothing a user types can become a command.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+
+const MP_HOME = must('MP_HOME');
+const MP_REPO = must('MP_REPO');
+const TOKEN = must('AGENT_TOKEN');
+const CLI = path.join(MP_REPO, 'deploy/multiproject/insforge-mp');
+const PORT = 9100;
+
+const SLUG_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const BACKUP_RE = /^\d{8}-\d{6}$/;
+const RESERVED = new Set(['panel', 'www', 'api', 'admin', 'console', 'mail', 'app', 'status']);
+
+function must(name) {
+  const v = process.env[name];
+  if (!v) {
+    console.error(`missing ${name}`);
+    process.exit(1);
+  }
+  return v;
+}
+
+function run(cmd, args, { timeout = 60_000, env = {} } = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      args,
+      { timeout, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, MP_HOME, ...env } },
+      (error, stdout, stderr) =>
+        resolve({ ok: !error, code: error?.code ?? 0, stdout: String(stdout), stderr: String(stderr) })
+    );
+  });
+}
+
+const cli = (args, opts) => run(CLI, args, { ...opts, env: { MP_ASSUME_YES: '1', ...(opts?.env ?? {}) } });
+
+function projectDir(slug) {
+  return path.join(MP_HOME, 'projects', slug);
+}
+
+function readEnv(slug) {
+  const file = path.join(projectDir(slug), '.env');
+  if (!fs.existsSync(file)) return null;
+  const env = {};
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
+    if (m) env[m[1]] = m[2];
+  }
+  return env;
+}
+
+function listSlugs() {
+  const dir = path.join(MP_HOME, 'projects');
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((s) => SLUG_RE.test(s) && fs.existsSync(path.join(dir, s, '.env')))
+    .sort();
+}
+
+// Containers that belong to insforge-mp, found by label.
+async function containers() {
+  const r = await run('docker', [
+    'ps', '-a', '--filter', 'label=com.insforge.mp.managed=true', '--format', '{{json .}}',
+  ]);
+  if (!r.ok) return [];
+  return r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+    .map((c) => {
+      const labels = Object.fromEntries(
+        String(c.Labels || '')
+          .split(',')
+          .map((kv) => kv.split('='))
+          .filter((kv) => kv.length === 2)
+      );
+      return {
+        name: c.Names,
+        state: c.State,
+        status: c.Status,
+        project: labels['com.insforge.mp.project'],
+        component: labels['com.insforge.mp.component'],
+      };
+    });
+}
+
+async function memoryByContainer() {
+  const r = await run('docker', ['stats', '--no-stream', '--format', '{{json .}}'], { timeout: 30_000 });
+  const out = {};
+  if (!r.ok) return out;
+  for (const line of r.stdout.split('\n').filter(Boolean)) {
+    const s = JSON.parse(line);
+    out[s.Name] = { mem: s.MemUsage.split(' / ')[0], cpu: s.CPUPerc };
+  }
+  return out;
+}
+
+function projectSummary(slug, env, cs, mem) {
+  const mine = cs.filter((c) => c.project === slug);
+  const api = mine.find((c) => c.component === 'api');
+  const rest = mine.find((c) => c.component === 'rest');
+  const state = api?.state === 'running' && rest?.state === 'running' ? 'running' : api ? api.state : 'missing';
+  let createdAt = null;
+  try {
+    createdAt = fs.statSync(path.join(projectDir(slug), '.env')).birthtime.toISOString();
+  } catch {}
+  return {
+    slug,
+    name: env.NAME || slug,
+    url: env.API_BASE_URL,
+    database: env.DB_NAME,
+    createdAt,
+    state,
+    containers: mine.map((c) => ({ ...c, ...(mem?.[c.name] ?? {}) })),
+  };
+}
+
+function listBackups(slug) {
+  const dir = path.join(MP_HOME, 'backups');
+  if (!fs.existsSync(dir)) return [];
+  const re = new RegExp(`^${slug}-(\\d{8}-\\d{6})\\.dump$`);
+  return fs
+    .readdirSync(dir)
+    .map((f) => f.match(re))
+    .filter(Boolean)
+    .map((m) => {
+      const id = m[1];
+      const st = fs.statSync(path.join(dir, m[0]));
+      const storage = path.join(dir, `${slug}-${id}-storage.tgz`);
+      const size = st.size + (fs.existsSync(storage) ? fs.statSync(storage).size : 0);
+      const iso = `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}T${id.slice(9, 11)}:${id.slice(11, 13)}:${id.slice(13, 15)}`;
+      return { id, sizeBytes: size, createdAt: new Date(st.mtime).toISOString(), label: iso };
+    })
+    .sort((a, b) => b.id.localeCompare(a.id));
+}
+
+// One operation per project at a time; `new` is serialized globally.
+const locks = new Set();
+async function withLock(key, fn) {
+  if (locks.has(key)) throw httpError(409, 'Hay otra operación en curso para este proyecto');
+  locks.add(key);
+  try {
+    return await fn();
+  } finally {
+    locks.delete(key);
+  }
+}
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+function requireProject(slug) {
+  if (!SLUG_RE.test(slug || '') || !readEnv(slug)) throw httpError(404, 'Proyecto no encontrado');
+  return readEnv(slug);
+}
+
+function tailOf(text, n = 40) {
+  return text.split('\n').slice(-n).join('\n');
+}
+
+async function readBody(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const c of req) {
+    size += c.length;
+    if (size > 64 * 1024) throw httpError(413, 'Cuerpo demasiado grande');
+    chunks.push(c);
+  }
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw httpError(400, 'JSON inválido');
+  }
+}
+
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+route('GET', /^\/projects$/, async () => {
+  const [cs, mem] = await Promise.all([containers(), memoryByContainer()]);
+  return listSlugs().map((s) => projectSummary(s, readEnv(s), cs, mem));
+});
+
+route('GET', /^\/core$/, async () => {
+  const [cs, mem] = await Promise.all([containers(), memoryByContainer()]);
+  return cs.filter((c) => c.project === '_core').map((c) => ({ ...c, ...(mem[c.name] ?? {}) }));
+});
+
+route('POST', /^\/projects$/, async (_m, body) => {
+  const slug = String(body.slug || '');
+  if (!SLUG_RE.test(slug)) throw httpError(400, 'Nombre inválido: minúsculas, números y guiones (2-31)');
+  if (RESERVED.has(slug)) throw httpError(400, `"${slug}" está reservado`);
+  if (readEnv(slug)) throw httpError(409, 'Ya existe un proyecto con ese nombre');
+  return withLock('__new__', async () => {
+    const r = await cli(['new', slug], { timeout: 6 * 60_000 });
+    if (!r.ok) throw httpError(500, `No se pudo crear: ${tailOf(r.stderr || r.stdout, 15)}`);
+    const name = typeof body.name === 'string' ? body.name : '';
+    if (name) setName(slug, name);
+    const [cs, mem] = await Promise.all([containers(), memoryByContainer()]);
+    return projectSummary(slug, readEnv(slug), cs, mem);
+  });
+});
+
+route('GET', /^\/projects\/([^/]+)$/, async ([slug]) => {
+  const env = requireProject(slug);
+  const [cs, mem] = await Promise.all([containers(), memoryByContainer()]);
+  return projectSummary(slug, env, cs, mem);
+});
+
+route('GET', /^\/projects\/([^/]+)\/keys$/, async ([slug]) => {
+  const env = requireProject(slug);
+  return {
+    url: env.API_BASE_URL,
+    dashboard: `${env.API_BASE_URL}/dashboard`,
+    adminEmail: env.ADMIN_EMAIL,
+    adminPassword: env.ADMIN_PASSWORD,
+    apiKey: env.ACCESS_API_KEY,
+    anonKey: env.ACCESS_ANON_KEY,
+  };
+});
+
+function setName(slug, raw) {
+  const name = String(raw).replace(/[^\p{L}\p{N} ._()-]/gu, '').trim().slice(0, 60);
+  if (!name) throw httpError(400, 'Nombre inválido');
+  const file = path.join(projectDir(slug), '.env');
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => !l.startsWith('NAME='));
+  lines.splice(1, 0, `NAME=${name}`);
+  fs.writeFileSync(file, lines.join('\n'), { mode: 0o600 });
+  return name;
+}
+
+route('PUT', /^\/projects\/([^/]+)\/name$/, async ([slug], body) => {
+  requireProject(slug);
+  return { name: setName(slug, body.name) };
+});
+
+const ACTIONS = { start: 'up', stop: 'down', restart: 'restart' };
+route('POST', /^\/projects\/([^/]+)\/(start|stop|restart)$/, async ([slug, action]) => {
+  requireProject(slug);
+  return withLock(slug, async () => {
+    const r = await cli([ACTIONS[action], slug], { timeout: 5 * 60_000 });
+    if (!r.ok) throw httpError(500, tailOf(r.stderr || r.stdout, 15));
+    return { ok: true };
+  });
+});
+
+route('DELETE', /^\/projects\/([^/]+)$/, async ([slug], body) => {
+  requireProject(slug);
+  if (body.confirm !== slug) throw httpError(400, 'Confirma escribiendo el nombre del proyecto');
+  return withLock(slug, async () => {
+    const r = await cli(['destroy', slug], { timeout: 5 * 60_000 });
+    if (!r.ok) throw httpError(500, tailOf(r.stderr || r.stdout, 15));
+    return { ok: true };
+  });
+});
+
+route('GET', /^\/projects\/([^/]+)\/logs\/(api|rest)$/, async ([slug, component], _b, url) => {
+  requireProject(slug);
+  const tail = Math.min(Math.max(parseInt(url.searchParams.get('tail') || '300', 10) || 300, 10), 2000);
+  const c = (await containers()).find((x) => x.project === slug && x.component === component);
+  if (!c) throw httpError(404, 'Contenedor no encontrado');
+  const r = await run('docker', ['logs', '--tail', String(tail), '--timestamps', c.name]);
+  return { logs: (r.stdout + r.stderr).slice(-400_000) };
+});
+
+route('GET', /^\/projects\/([^/]+)\/backups$/, async ([slug]) => {
+  requireProject(slug);
+  return listBackups(slug);
+});
+
+route('POST', /^\/projects\/([^/]+)\/backups$/, async ([slug]) => {
+  requireProject(slug);
+  return withLock(slug, async () => {
+    const r = await cli(['backup', slug], { timeout: 30 * 60_000 });
+    if (!r.ok) throw httpError(500, tailOf(r.stderr || r.stdout, 15));
+    return listBackups(slug)[0] ?? null;
+  });
+});
+
+function backupFiles(slug, id) {
+  if (!BACKUP_RE.test(id || '')) throw httpError(400, 'Respaldo inválido');
+  const dir = path.join(MP_HOME, 'backups');
+  const dump = path.join(dir, `${slug}-${id}.dump`);
+  if (!fs.existsSync(dump)) throw httpError(404, 'Respaldo no encontrado');
+  return { dump, storage: path.join(dir, `${slug}-${id}-storage.tgz`) };
+}
+
+route('DELETE', /^\/projects\/([^/]+)\/backups\/([^/]+)$/, async ([slug, id]) => {
+  requireProject(slug);
+  const f = backupFiles(slug, id);
+  fs.rmSync(f.dump, { force: true });
+  fs.rmSync(f.storage, { force: true });
+  return { ok: true };
+});
+
+route('POST', /^\/projects\/([^/]+)\/backups\/([^/]+)\/restore$/, async ([slug, id]) => {
+  requireProject(slug);
+  const f = backupFiles(slug, id);
+  return withLock(slug, async () => {
+    const r = await cli(['restore', slug, f.dump], { timeout: 30 * 60_000 });
+    if (!r.ok) throw httpError(500, tailOf(r.stderr || r.stdout, 15));
+    return { ok: true };
+  });
+});
+
+route('GET', /^\/projects\/([^/]+)\/backups\/([^/]+)\/download$/, async ([slug, id]) => {
+  requireProject(slug);
+  const f = backupFiles(slug, id);
+  return { __file: f.dump, __name: `${slug}-${id}.dump` };
+});
+
+function authorized(req) {
+  const h = req.headers.authorization || '';
+  const given = Buffer.from(h.startsWith('Bearer ') ? h.slice(7) : '');
+  const want = Buffer.from(TOKEN);
+  return given.length === want.length && crypto.timingSafeEqual(given, want);
+}
+
+http
+  .createServer(async (req, res) => {
+    const send = (status, data) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+    try {
+      if (!authorized(req)) return send(401, { error: 'unauthorized' });
+      const url = new URL(req.url, 'http://agent');
+      for (const r of routes) {
+        if (r.method !== req.method) continue;
+        const m = url.pathname.match(r.pattern);
+        if (!m) continue;
+        const body = req.method === 'GET' ? {} : await readBody(req);
+        const out = await r.handler(m.slice(1).map(decodeURIComponent), body, url);
+        if (out && out.__file) {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': `attachment; filename="${out.__name}"`,
+            'Content-Length': fs.statSync(out.__file).size,
+          });
+          return fs.createReadStream(out.__file).pipe(res);
+        }
+        return send(200, out);
+      }
+      send(404, { error: 'not found' });
+    } catch (e) {
+      send(e.status || 500, { error: e.message || 'error' });
+    }
+  })
+  .listen(PORT, () => console.log(`insforge-mp agent on :${PORT}`));

@@ -14,6 +14,7 @@ import type {
   DashboardMetricsResponse,
 } from '@insforge/dashboard';
 import { partnerService } from './partner.service';
+import { getSelfHostedConsoleOrigin, isEmbeddedInSelfHostedConsole } from '../helpers';
 
 const VALID_METRICS_RANGES: readonly DashboardMetricsRange[] = ['1h', '6h', '24h', '3d'] as const;
 const VALID_METRIC_NAMES: readonly DashboardMetricName[] = [
@@ -124,6 +125,11 @@ async function isTrustedCloudOrigin(origin: string): Promise<boolean> {
     return true;
   }
 
+  // multiproject: the self-hosted panel next to this project.
+  if (isEmbeddedInSelfHostedConsole() && normalizedOrigin === getSelfHostedConsoleOrigin()) {
+    return true;
+  }
+
   const partnerOrigins = await partnerService.fetchPartnerOrigins();
   return partnerOrigins.has(normalizedOrigin);
 }
@@ -181,7 +187,15 @@ function getOpenerWindow(): Window | null {
 }
 
 function getParentOrigin(): string | null {
-  if (typeof window === 'undefined' || !getParentWindow() || !document.referrer) {
+  if (typeof window === 'undefined' || !getParentWindow()) {
+    return null;
+  }
+
+  if (isEmbeddedInSelfHostedConsole()) {
+    return getSelfHostedConsoleOrigin();
+  }
+
+  if (!document.referrer) {
     return null;
   }
 

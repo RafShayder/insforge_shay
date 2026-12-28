@@ -19,6 +19,10 @@ services:
       PGRST_DB_CHANNEL_ENABLED: "true"
       PGRST_DB_CHANNEL: pgrst
     mem_limit: ${REST_MEM_LIMIT:-128m}
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "__SLUG__"
+      com.insforge.mp.component: "rest"
     networks: [mp]
 
   __SLUG__-api:
@@ -60,7 +64,15 @@ services:
       - STORAGE_DIR=/insforge-storage
       - INSFORGE_TELEMETRY_DISABLED=${INSFORGE_TELEMETRY_DISABLED:-true}
       - NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_MB:-384}
+      # Panel SSO: the console signs short-lived admin codes; the backend checks
+      # them against the console's public key (same flow as InsForge Cloud).
+      - CLOUD_API_HOST=http://console:8080
+      - PROJECT_ID=__SLUG__
     mem_limit: ${API_MEM_LIMIT:-512m}
+    labels:
+      com.insforge.mp.managed: "true"
+      com.insforge.mp.project: "__SLUG__"
+      com.insforge.mp.component: "api"
     volumes:
       - storage-data:/insforge-storage
       - logs:/insforge-logs

@@ -17,6 +17,8 @@
 #   insforge-mp proxy                regenerate the Caddyfile and reload the proxy
 #   insforge-mp stats                memory/CPU of every container
 #   insforge-mp destroy <slug>       delete a project and ALL its data (asks first)
+#   insforge-mp panel                web panel URL and owner login
+#   insforge-mp panel-password       generate a new panel password
 #
 # Settings (environment, saved by `init` into MP_HOME/core.env):
 #   MP_HOME     data folder (default ~/insforge-mp)
@@ -32,7 +34,20 @@ CORE_ENV="$MP_HOME/core.env"
 
 die() { echo "error: $*" >&2; exit 1; }
 rand() { openssl rand -hex "$1"; }
-need_slug() { [[ "${1:-}" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "slug inválido '${1:-}': minúsculas, números y guiones, 2-31 caracteres"; }
+RESERVED_SLUGS=" panel www api admin console mail app status "
+need_slug() {
+  [[ "${1:-}" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "slug inválido '${1:-}': minúsculas, números y guiones, 2-31 caracteres"
+  [[ "$RESERVED_SLUGS" != *" $1 "* ]] || die "'$1' está reservado"
+}
+# The web agent runs commands non-interactively; it confirms in the UI instead.
+confirm() { # slug prompt
+  [[ "${MP_ASSUME_YES:-}" == 1 ]] && return 0
+  read -r -p "$2 Escribe el slug para confirmar: " ok
+  [[ "$ok" == "$1" ]] || die "cancelado"
+}
+ensure_var() { # name value: add to core.env only if missing
+  grep -qE "^$1=" "$CORE_ENV" || echo "$1=$2" >> "$CORE_ENV"
+}
 pdir() { echo "$MP_HOME/projects/$1"; }
 exists() { [[ -f "$(pdir "$1")/.env" ]]; }
 dbname() { echo "p_${1//-/_}"; }
@@ -73,6 +88,7 @@ api_healthy() {
 cmd_init() {
   mkdir -p "$MP_HOME/projects" "$MP_HOME/backups"
   chmod 700 "$MP_HOME"
+  local new_pw=""
   if [[ ! -f "$CORE_ENV" ]]; then
     umask 077
     cat > "$CORE_ENV" <<EOF
@@ -87,12 +103,37 @@ BACKEND_IMAGE=${BACKEND_IMAGE:-}
 EOF
     echo "Creado $CORE_ENV"
   fi
-  [[ -f "$MP_HOME/Caddyfile" ]] || write_caddyfile
-  core up -d
-  wait_pg
-  echo "Servicios compartidos arriba (postgres, deno, proxy)."
+  # Panel + agent settings (added to older installs too).
+  grep -qE '^CONSOLE_ADMIN_PASSWORD=' "$CORE_ENV" || new_pw="$(rand 12)"
+  ensure_var CONSOLE_ADMIN_EMAIL "${CONSOLE_ADMIN_EMAIL:-admin@panel.local}"
+  [[ -n "$new_pw" ]] && ensure_var CONSOLE_ADMIN_PASSWORD "$new_pw"
+  ensure_var CONSOLE_SESSION_SECRET "$(rand 32)"
+  ensure_var AGENT_TOKEN "$(rand 32)"
+  ensure_var MP_REPO "$REPO"
+  ensure_var MP_UID "$(id -u)"
+  ensure_var MP_DOCKER_GID "$(stat -c %g /var/run/docker.sock)"
   load_core
+  write_caddyfile
+  core up -d --build --remove-orphans
+  wait_pg
+  docker exec insforge-mp-proxy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
+  echo "Servicios compartidos arriba (postgres, deno, proxy, panel, agente)."
+  if [[ -n "$new_pw" ]]; then echo; cmd_panel; fi
   [[ -n "${BACKEND_IMAGE:-}" ]] || echo "Siguiente paso: insforge-mp build"
+}
+
+cmd_panel() {
+  load_core
+  local url
+  if [[ -n "${MP_DOMAIN:-}" ]]; then url="https://panel.$MP_DOMAIN"; else url="http://panel.localhost:${HTTP_PORT:-80}"; fi
+  printf 'Panel:       %s\nEmail:       %s\nContraseña:  %s\n' "$url" "$CONSOLE_ADMIN_EMAIL" "$CONSOLE_ADMIN_PASSWORD"
+}
+
+cmd_panel_password() {
+  load_core
+  sed -i "s|^CONSOLE_ADMIN_PASSWORD=.*|CONSOLE_ADMIN_PASSWORD=$(rand 12)|" "$CORE_ENV"
+  core up -d console >/dev/null 2>&1
+  cmd_panel
 }
 
 cmd_build() {
@@ -127,7 +168,7 @@ SQL
   sed '/^CREATE ROLE/d' "$REPO/deploy/docker-init/db/db-init.sql" | pg -d "$db" >/dev/null
   pg -d "$db" < "$MPDIR/sql/project-init.sql" >/dev/null
 
-  sed "s/__SLUG__/$slug/g" "$MPDIR/project.template.yml" > "$d/compose.yml"
+  write_project_compose "$slug"
   umask 077
   cat > "$d/.env" <<EOF
 # Proyecto $slug — generado $(date -Iseconds). NO versionar.
@@ -151,8 +192,13 @@ EOF
   cmd_keys "$slug"
 }
 
+write_project_compose() {
+  sed "s/__SLUG__/$1/g" "$MPDIR/project.template.yml" > "$(pdir "$1")/compose.yml"
+}
+
 cmd_up() {
   local slug="$1"; exists "$slug" || die "no existe '$slug'"
+  write_project_compose "$slug"   # pick up template changes (labels, env)
   proj "$slug" up -d
   echo -n "Esperando a $slug "
   local i; for i in $(seq 1 120); do
@@ -200,6 +246,11 @@ write_caddyfile() {
   {
     echo "# Generado por insforge-mp: un bloque por proyecto."
     if [[ -z "${MP_DOMAIN:-}" ]]; then printf '{\n  auto_https off\n}\n'; fi
+    # Web panel.
+    if [[ -n "${MP_DOMAIN:-}" ]]; then echo "panel.$MP_DOMAIN {"
+    else echo "http://panel.localhost:${HTTP_PORT:-80} {"; fi
+    echo "  reverse_proxy console:8080"
+    echo "}"
     local n=0
     for s in $(slugs); do
       n=$((n + 1))
@@ -221,7 +272,7 @@ cmd_proxy() {
   if docker ps --format '{{.Names}}' | grep -qx insforge-mp-proxy-1; then
     docker exec insforge-mp-proxy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || die "caddy no aceptó el Caddyfile"
   fi
-  echo "Proxy con $(grep -c reverse_proxy "$MP_HOME/Caddyfile") proyecto(s)."
+  echo "Proxy con $(grep -c 'reverse_proxy .*-api' "$MP_HOME/Caddyfile") proyecto(s)."
 }
 
 cmd_backup() {
@@ -242,8 +293,7 @@ cmd_backup() {
 
 cmd_restore() {
   local s="$1" file="${2:-}"; exists "$s" || die "no existe '$s'"; [[ -f "$file" ]] || die "no existe el archivo '$file'"
-  read -r -p "Esto REEMPLAZA la base de '$s' con $file. Escribe el slug para confirmar: " ok
-  [[ "$ok" == "$s" ]] || die "cancelado"
+  confirm "$s" "Esto REEMPLAZA la base de '$s' con $file."
   local db; db="$(penv "$s" DB_NAME)"
   proj "$s" stop
   docker exec -i insforge-mp-postgres-1 pg_restore -U postgres -d "$db" --clean --if-exists --no-owner --role="$db" < "$file" 2>&1 \
@@ -254,7 +304,7 @@ cmd_restore() {
 
 cmd_upgrade() {
   cmd_build
-  local s; for s in $(slugs); do echo "→ $s"; proj "$s" up -d; done
+  local s; for s in $(slugs); do echo "→ $s"; write_project_compose "$s"; proj "$s" up -d; done
   echo "Proyectos recreados con la imagen nueva (cada uno corre sus migraciones al arrancar)."
 }
 
@@ -265,8 +315,7 @@ cmd_stats() {
 
 cmd_destroy() {
   local s="$1"; exists "$s" || die "no existe '$s'"
-  read -r -p "Esto BORRA la base, los archivos y las keys de '$s'. Escribe el slug para confirmar: " ok
-  [[ "$ok" == "$s" ]] || die "cancelado"
+  confirm "$s" "Esto BORRA la base, los archivos y las keys de '$s'."
   local db; db="$(penv "$s" DB_NAME)"
   proj "$s" down -v
   pg -d postgres <<SQL
@@ -296,5 +345,7 @@ case "${1:-}" in
   proxy)   cmd_proxy ;;
   stats)   cmd_stats ;;
   destroy) cmd_destroy "${2:-}" ;;
-  *) sed -n '2,24p' "$0"; exit 1 ;;
+  panel)   cmd_panel ;;
+  panel-password) cmd_panel_password ;;
+  *) sed -n '2,26p' "$0"; exit 1 ;;
 esac
