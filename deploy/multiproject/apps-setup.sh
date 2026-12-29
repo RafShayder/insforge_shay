@@ -50,7 +50,8 @@ echo "== pm2 al arranque"
 asapp() { sudo -u "$APPS_USER" -H env PM2_HOME="$APPS_USER_HOME/.pm2" "$@"; }
 pm2 startup systemd -u "$APPS_USER" --hp "$APPS_USER_HOME" >/dev/null
 systemctl enable "pm2-$APPS_USER" >/dev/null 2>&1 || true
-asapp pm2 ping >/dev/null
+# Let systemd own the daemon (it resurrects the saved apps at boot).
+systemctl is-active --quiet "pm2-$APPS_USER" || { asapp pm2 kill >/dev/null 2>&1 || true; systemctl start "pm2-$APPS_USER"; }
 if ! asapp pm2 jlist 2>/dev/null | grep -q pm2-logrotate; then
   asapp pm2 install pm2-logrotate >/dev/null 2>&1 || echo "aviso: no se pudo instalar pm2-logrotate"
   asapp pm2 set pm2-logrotate:max_size 10M >/dev/null 2>&1 || true
