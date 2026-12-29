@@ -53,7 +53,7 @@ async function busy(text, fn) {
   }
 }
 
-function confirmDialog({ title, text, expected, okLabel = 'Confirmar' }) {
+function confirmDialog({ title, text, expected, okLabel = 'Confirmar', options = [] }) {
   return new Promise((resolve) => {
     const dlg = $('#dlg-confirm');
     $('#confirm-title').textContent = title;
@@ -62,10 +62,18 @@ function confirmDialog({ title, text, expected, okLabel = 'Confirmar' }) {
     $('#confirm-type-label').hidden = !expected;
     $('#confirm-expected').textContent = expected || '';
     $('#confirm-input').value = '';
+    const boxes = options.map((o) => {
+      const input = el('input', { type: 'checkbox' });
+      input.checked = !!o.checked;
+      return [o.id, input, el('label', {}, input, o.label)];
+    });
+    $('#confirm-options').replaceChildren(...boxes.map((b) => b[2]));
+    const values = () => Object.fromEntries(boxes.map(([id, input]) => [id, input.checked]));
     const done = (v) => {
       dlg.close();
       $('#confirm-form').onsubmit = null;
       $('#confirm-cancel').onclick = null;
+      dlg.oncancel = null;
       resolve(v);
     };
     $('#confirm-form').onsubmit = (e) => {
@@ -74,11 +82,20 @@ function confirmDialog({ title, text, expected, okLabel = 'Confirmar' }) {
         $('#confirm-input').focus();
         return;
       }
-      done(true);
+      done(values());
     };
     $('#confirm-cancel').onclick = () => done(false);
+    dlg.oncancel = (e) => { e.preventDefault(); done(false); };
     dlg.showModal();
   });
+}
+
+// Two steps: 1) what will be deleted (+ options), 2) type the exact name.
+async function doubleConfirm({ title, summary, options, expected, finalText, okLabel }) {
+  const first = await confirmDialog({ title: `${title} · paso 1 de 2`, text: summary, options, okLabel: 'Continuar' });
+  if (!first) return false;
+  const second = await confirmDialog({ title: `${title} · paso 2 de 2`, text: finalText, expected, okLabel });
+  return second ? first : false;
 }
 
 const fmtBytes = (n) =>
@@ -170,10 +187,49 @@ async function loadApps() {
         el('td', {}, a.project ? el('a', { href: `#/p/${a.project}`, class: 'link' }, a.project) : '—'),
         el('td', {}, el('span', { class: `badge ${a.state}` }, APP_STATE[a.state] || a.state)),
         el('td', {}, fmtDate(a.deployedAt)),
-        el('td', { class: 'actions' }, a.kind === 'node' ? el('button', { class: 'ghost', onclick: () => showAppLogs(a.name) }, 'Logs') : '')
+        el(
+          'td',
+          { class: 'actions' },
+          a.kind === 'node' ? el('button', { class: 'ghost', onclick: () => showAppLogs(a.name) }, 'Logs') : '',
+          a.kind === 'node' ? el('button', { class: 'ghost', onclick: () => appAction(a, 'restart') }, 'Reiniciar') : '',
+          a.kind === 'node' && a.state === 'running' ? el('button', { class: 'ghost', onclick: () => appAction(a, 'stop') }, 'Detener') : '',
+          el('button', { class: 'danger', onclick: () => deleteApp(a).catch((e) => toast(e.message, true)) }, 'Eliminar')
+        )
       )
     )
   );
+}
+
+async function appAction(a, action) {
+  const label = action === 'restart' ? 'Reiniciando' : 'Deteniendo';
+  try {
+    await busy(`${label} ${a.name}…`, () => api('POST', `/api/apps/${a.name}/${action}`));
+    toast(action === 'restart' ? `${a.name} reiniciada` : `${a.name} detenida`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+  loadApps();
+}
+
+async function deleteApp(a) {
+  const host = a.url.replace(/^https?:\/\//, '');
+  const ok = await doubleConfirm({
+    title: `Eliminar web "${a.name}"`,
+    summary:
+      `Se borrará del servidor:\n` +
+      `• el link ${host} (dejará de responder)\n` +
+      `• su código y sus versiones anteriores\n` +
+      (a.kind === 'node' ? `• el proceso pm2 (puerto ${a.port}) y sus logs\n` : '') +
+      `• sus variables de entorno\n\n` +
+      (a.project ? `El proyecto "${a.project}" y sus datos NO se tocan.` : 'No está ligada a ningún proyecto.'),
+    finalText: 'Esto no se puede deshacer. Para volver a publicarla tendrás que desplegarla de nuevo.',
+    expected: a.name,
+    okLabel: 'Eliminar web',
+  });
+  if (!ok) return;
+  await busy(`Eliminando ${a.name}…`, () => api('DELETE', `/api/apps/${a.name}`, { confirm: a.name }));
+  toast(`Web ${a.name} eliminada`);
+  loadApps();
 }
 
 async function showAppLogs(name) {
@@ -308,10 +364,42 @@ async function renameProject(name) {
 
 async function deleteProject() {
   const slug = current.slug;
-  const ok = await confirmDialog({ title: 'Eliminar proyecto', text: `Se borrarán la base de datos, archivos, funciones y keys de "${current.name}".`, expected: slug, okLabel: 'Eliminar' });
+  const [apps, backups] = await Promise.all([
+    api('GET', '/api/apps').catch(() => []),
+    api('GET', `/api/projects/${slug}/backups`).catch(() => []),
+  ]);
+  const linked = apps.filter((a) => a.project === slug);
+  const options = [];
+  if (linked.length) {
+    options.push({ id: 'removeApps', checked: true, label: `Eliminar también sus webs: ${linked.map((a) => a.name).join(', ')}` });
+  }
+  if (backups.length) {
+    options.push({ id: 'removeBackups', checked: false, label: `Borrar también sus ${backups.length} respaldo(s) (si no, se borran solos a los 14 días)` });
+  }
+  const ok = await doubleConfirm({
+    title: `Eliminar proyecto "${current.name}"`,
+    summary:
+      `Se borrará de forma permanente:\n` +
+      `• la base de datos (tablas, usuarios, RLS)\n` +
+      `• los archivos de storage y las funciones\n` +
+      `• las keys, los secretos y los schedules\n` +
+      `• sus contenedores y su URL ${current.url.replace(/^https?:\/\//, '')}\n` +
+      (linked.length ? `\nTiene ${linked.length} web(s) conectadas; sin el proyecto dejarán de funcionar.` : '') +
+      (backups.length ? '' : '\nNo tiene respaldos: después no habrá forma de recuperarlo.'),
+    options,
+    finalText: 'Esto no se puede deshacer.',
+    expected: slug,
+    okLabel: 'Eliminar proyecto',
+  });
   if (!ok) return false;
-  await busy('Eliminando proyecto…', () => api('DELETE', `/api/projects/${slug}`, { confirm: slug }));
-  toast('Proyecto eliminado');
+  const r = await busy('Eliminando proyecto…', () =>
+    api('DELETE', `/api/projects/${slug}`, { confirm: slug, removeApps: !!ok.removeApps, removeBackups: !!ok.removeBackups })
+  );
+  const extra = [];
+  if (r.removedApps?.length) extra.push(`${r.removedApps.length} web(s)`);
+  if (r.removedBackups) extra.push(`${r.removedBackups} respaldo(s)`);
+  toast(`Proyecto eliminado${extra.length ? ` junto con ${extra.join(' y ')}` : ''}`);
+  if (r.failedApps?.length) toast(`No se pudieron borrar: ${r.failedApps.join(', ')}`, true);
   location.hash = '#/';
   return true;
 }

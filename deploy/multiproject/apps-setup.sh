@@ -67,6 +67,30 @@ for net in 172.16.0.0/12 192.168.0.0/16; do
 done
 netfilter-persistent save >/dev/null
 
+echo "== Acciones del panel sobre las webs (borrar, reiniciar, detener)"
+MP_HOME_DIR="${MP_HOME:-/home/$TARGET_USER/insforge-mp}"
+install -d -m 700 -o "$TARGET_USER" -g "$TARGET_USER" "$MP_HOME_DIR" \
+  "$MP_HOME_DIR/app-requests" "$MP_HOME_DIR/app-requests.tmp" "$MP_HOME_DIR/app-results"
+cat > /etc/systemd/system/insforge-mp-apps.service <<UNIT
+[Unit]
+Description=insforge-mp: web app requests from the panel
+[Service]
+Type=oneshot
+User=$TARGET_USER
+Environment=MP_HOME=$MP_HOME_DIR
+ExecStart=$HERE/insforge-mp app process-requests
+UNIT
+cat > /etc/systemd/system/insforge-mp-apps.path <<UNIT
+[Unit]
+Description=insforge-mp: watch panel requests
+[Path]
+DirectoryNotEmpty=$MP_HOME_DIR/app-requests
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now insforge-mp-apps.path >/dev/null 2>&1
+
 echo "== Comando insforge-mp"
 ln -sfn "$HERE/insforge-mp" /usr/local/bin/insforge-mp
 

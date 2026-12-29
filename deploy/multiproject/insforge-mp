@@ -331,6 +331,13 @@ SQL
   rm -rf "$(pdir "$s")"
   cmd_proxy >/dev/null
   echo "Proyecto '$s' eliminado."
+  local a linked=""
+  for a in $(app_names); do [[ "$(aget "$a" PROJECT)" == "$s" ]] && linked="$linked $a"; done
+  if [[ -n "$linked" ]]; then
+    echo "Webs que usaban este proyecto:$linked"
+    echo "Ya no tienen backend; bórralas con: insforge-mp app remove <nombre>"
+  fi
+  return 0
 }
 
 case "${1:-}" in

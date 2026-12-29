@@ -266,7 +266,25 @@ route('DELETE', /^\/projects\/([^/]+)$/, async ([slug], body) => {
   return withLock(slug, async () => {
     const r = await cli(['destroy', slug], { timeout: 5 * 60_000 });
     if (!r.ok) throw httpError(500, tailOf(r.stderr || r.stdout, 15));
-    return { ok: true };
+    const removedApps = [];
+    const failedApps = [];
+    if (body.removeApps === true) {
+      for (const [name, m] of listApps()) {
+        if (m.PROJECT !== slug) continue;
+        const res = await appRequest('remove', name).catch((e) => ({ ok: false, output: e.message }));
+        (res.ok ? removedApps : failedApps).push(name);
+      }
+    }
+    let removedBackups = 0;
+    if (body.removeBackups === true) {
+      for (const b of listBackups(slug)) {
+        const f = backupFiles(slug, b.id);
+        fs.rmSync(f.dump, { force: true });
+        fs.rmSync(f.storage, { force: true });
+        removedBackups++;
+      }
+    }
+    return { ok: true, removedApps, failedApps, removedBackups };
   });
 });
 
@@ -374,6 +392,57 @@ async function appSummary(name, m) {
     release, deployedAt: m.DEPLOYED || null, createdAt: m.CREATED || null, state,
   };
 }
+
+// The agent cannot touch pm2 or APPS_HOME (read-only here). It asks the host:
+// insforge-mp-apps.path runs `insforge-mp app process-requests` as the admin
+// user, which accepts only remove|restart|stop and a valid name.
+const REQ_DIR = path.join(MP_HOME, 'app-requests');
+const REQ_TMP = path.join(MP_HOME, 'app-requests.tmp');
+const RES_DIR = path.join(MP_HOME, 'app-results');
+async function appRequest(action, name) {
+  if (!['remove', 'restart', 'stop'].includes(action) || !SLUG_RE.test(name)) throw httpError(400, 'Acción inválida');
+  if (!fs.existsSync(REQ_DIR)) throw httpError(503, 'El servidor no tiene activadas las acciones del panel (corre apps-setup.sh)');
+  const id = crypto.randomBytes(16).toString('hex');
+  fs.mkdirSync(REQ_TMP, { recursive: true });
+  const tmp = path.join(REQ_TMP, id);
+  fs.writeFileSync(tmp, `${action} ${name}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, path.join(REQ_DIR, `${id}.req`));
+  const res = path.join(RES_DIR, `${id}.json`);
+  for (let i = 0; i < 240; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (fs.existsSync(res)) {
+      const out = JSON.parse(fs.readFileSync(res, 'utf8'));
+      fs.rmSync(res, { force: true });
+      return out;
+    }
+  }
+  throw httpError(504, 'El servidor no respondió a la solicitud (revisa insforge-mp-apps.path)');
+}
+
+function requireApp(name) {
+  const m = SLUG_RE.test(name || '') ? readKv(path.join(APPS_HOME, name, 'app.env')) : null;
+  if (!m) throw httpError(404, 'Web no encontrada');
+  return m;
+}
+
+route('POST', /^\/apps\/([^/]+)\/(restart|stop)$/, async ([name, action]) => {
+  requireApp(name);
+  return withLock(`app:${name}`, async () => {
+    const r = await appRequest(action, name);
+    if (!r.ok) throw httpError(500, tailOf(r.output, 15));
+    return { ok: true };
+  });
+});
+
+route('DELETE', /^\/apps\/([^/]+)$/, async ([name], body) => {
+  requireApp(name);
+  if (body.confirm !== name) throw httpError(400, 'Confirma escribiendo el nombre de la web');
+  return withLock(`app:${name}`, async () => {
+    const r = await appRequest('remove', name);
+    if (!r.ok) throw httpError(500, tailOf(r.output, 15));
+    return { ok: true };
+  });
+});
 
 route('GET', /^\/apps$/, async () => Promise.all(listApps().map(([n, m]) => appSummary(n, m))));
 

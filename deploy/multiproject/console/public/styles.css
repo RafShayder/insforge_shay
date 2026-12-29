@@ -114,6 +114,11 @@ label { display: block; margin-bottom: 14px; color: var(--muted); font-size: 13p
 .spinner { width: 34px; height: 34px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+.pre { white-space: pre-line; }
+#confirm-options label { display: flex; gap: 8px; align-items: center; color: var(--text); margin-bottom: 10px; }
+#confirm-options input { width: auto; margin: 0; }
+.step { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+
 /* webs */
 .webs-head { margin-top: 36px; }
 .link { color: var(--accent); }

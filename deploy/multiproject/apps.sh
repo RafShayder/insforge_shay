@@ -189,6 +189,7 @@ cmd_app() {
     rollback) app_rollback "${1:-}" ;;
     env)      app_env "$@" ;;
     remove|rm) app_remove "${1:-}" ;;
+    process-requests) app_process_requests ;;
     *) app_usage; exit 1 ;;
   esac
 }
@@ -416,6 +417,34 @@ app_remove() {
   asapp rm -rf "$(adir "$a")"
   cmd_proxy >/dev/null
   echo "Web '$a' eliminada."
+}
+
+# Requests from the web panel. The panel's agent has no rights over pm2 or
+# $APPS_HOME, so it drops "<action> <name>" into $MP_HOME/app-requests/<id>.req
+# and a systemd path unit (insforge-mp-apps.path) runs this as the admin user.
+# Only these actions and valid names are accepted; results go to app-results/.
+app_process_requests() {
+  local qd="$MP_HOME/app-requests" rd="$MP_HOME/app-results" f id action name out rc
+  mkdir -p "$qd" "$rd"
+  for f in "$qd"/*; do
+    [[ -e "$f" ]] || continue
+    id="$(basename "$f" .req)"
+    if [[ "$f" != *.req || ! "$id" =~ ^[a-f0-9]{32}$ ]]; then rm -f "$f"; continue; fi
+    action=""; name=""
+    read -r action name _ < "$f" || true
+    rm -f "$f"
+    if [[ ! "$action" =~ ^(remove|restart|stop)$ || ! "$name" =~ ^[a-z][a-z0-9-]{1,30}$ ]]; then
+      out="solicitud inválida"; rc=2
+    else
+      set +e
+      out="$(MP_ASSUME_YES=1 "$MPDIR/insforge-mp" app "$action" "$name" 2>&1)"; rc=$?
+      set -e
+    fi
+    echo "$(date -Iseconds) panel: $action $name -> $rc" >> "$MP_HOME/app-requests.log"
+    node -e 'process.stdout.write(JSON.stringify({ ok: process.argv[1] === "0", output: process.argv[2].slice(-4000) }))' \
+      "$rc" "$out" > "$rd/$id.json.tmp" && mv -f "$rd/$id.json.tmp" "$rd/$id.json"
+  done
+  find "$rd" -type f -mmin +60 -delete 2>/dev/null || true
 }
 
 # Caddy blocks for every app (called from write_caddyfile).

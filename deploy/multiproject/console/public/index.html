@@ -117,7 +117,7 @@
       </div>
       <div class="card danger-zone">
         <h3>Eliminar proyecto</h3>
-        <p>Borra la base de datos, los archivos, las funciones y las keys. No se puede deshacer (los respaldos se conservan hasta que expiren).</p>
+        <p>Borra la base de datos, los archivos, las funciones y las keys. Te pide dos confirmaciones y puedes elegir borrar también sus webs y respaldos.</p>
         <button id="delete-project" class="danger">Eliminar proyecto…</button>
       </div>
     </div>
@@ -150,7 +150,8 @@
   <dialog id="dlg-confirm" class="dialog">
     <form id="confirm-form" method="dialog">
       <h3 id="confirm-title"></h3>
-      <p id="confirm-text"></p>
+      <p id="confirm-text" class="pre"></p>
+      <div id="confirm-options"></div>
       <label id="confirm-type-label" hidden>Escribe <b id="confirm-expected"></b> para confirmar<input id="confirm-input" autocomplete="off"></label>
       <div class="row end">
         <button type="button" id="confirm-cancel" class="ghost">Cancelar</button>
