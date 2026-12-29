@@ -432,12 +432,15 @@ write_app_blocks() {
     else
       local serve; serve="$(aget "$a" SERVE)"; [[ "$serve" == . ]] && serve=""
       echo "  root * $(adir "$a")/current${serve:+/$serve}"
-      echo "  @hidden path_regexp /\\.(env|git)"
-      echo "  respond @hidden 404"
       echo "  @assets path /assets/* /_next/static/* /_astro/* /static/*"
       echo "  header @assets Cache-Control \"public, max-age=31536000, immutable\""
-      if [[ "$(aget "$a" SPA)" != 0 ]]; then echo "  try_files {path} {path}/ /index.html"; fi
-      echo "  file_server"
+      # route keeps this order: hidden files are refused before try_files.
+      echo "  route {"
+      echo "    @hidden path_regexp /\\.(env|git)"
+      echo "    respond @hidden 404"
+      if [[ "$(aget "$a" SPA)" != 0 ]]; then echo "    try_files {path} {path}/ /index.html"; fi
+      echo "    file_server"
+      echo "  }"
     fi
     echo "}"
   done
