@@ -78,7 +78,7 @@ cmd_deploy() {
   local extra=()
   if [[ -n "$envfile" ]]; then
     [[ -f "$envfile" ]] || die "no existe '$envfile'"
-    local tmpd; tmpd="$(mktemp -d)"; trap 'rm -rf "$tmpd"' EXIT
+    ENV_TMPD="$(mktemp -d)"; trap 'rm -rf "${ENV_TMPD:-}"' EXIT; local tmpd="$ENV_TMPD"
     # Only KEY=value lines; never the admin key unless asked for by name.
     grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$envfile" | tr -d '\r' > "$tmpd/.insforge-deploy.env" || true
     extra=(-C "$tmpd" .insforge-deploy.env)
