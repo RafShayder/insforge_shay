@@ -151,6 +151,8 @@ const PROXY = [
   ['GET', new RegExp(`^/api/projects$`)],
   ['POST', new RegExp(`^/api/projects$`)],
   ['GET', new RegExp(`^/api/core$`)],
+  ['GET', new RegExp(`^/api/apps$`)],
+  ['GET', new RegExp(`^/api/apps/${SLUG}/logs$`)],
   ['GET', new RegExp(`^/api/projects/${SLUG}$`)],
   ['DELETE', new RegExp(`^/api/projects/${SLUG}$`)],
   ['GET', new RegExp(`^/api/projects/${SLUG}/keys$`)],

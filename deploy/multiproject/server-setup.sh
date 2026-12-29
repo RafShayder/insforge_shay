@@ -50,4 +50,7 @@ cat > /etc/cron.d/insforge-mp-backup <<EOF
 30 3 * * * $TARGET_USER $REPO/deploy/multiproject/insforge-mp backup --all >> /home/$TARGET_USER/insforge-mp-backup.log 2>&1
 EOF
 
+echo "== Webs (Node.js, pm2, usuario insforge-apps)"
+"$REPO/deploy/multiproject/apps-setup.sh"
+
 echo "Listo. Cierra y abre la sesión SSH para usar docker sin sudo."

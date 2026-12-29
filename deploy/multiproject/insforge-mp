@@ -19,6 +19,7 @@
 #   insforge-mp destroy <slug>       delete a project and ALL its data (asks first)
 #   insforge-mp panel                web panel URL and owner login
 #   insforge-mp panel-password       generate a new panel password
+#   insforge-mp app ...              web apps at https://<app>.web.<domain> (see: insforge-mp app)
 #
 # Settings (environment, saved by `init` into MP_HOME/core.env):
 #   MP_HOME     data folder (default ~/insforge-mp)
@@ -34,7 +35,7 @@ CORE_ENV="$MP_HOME/core.env"
 
 die() { echo "error: $*" >&2; exit 1; }
 rand() { openssl rand -hex "$1"; }
-RESERVED_SLUGS=" panel www api admin console mail app status "
+RESERVED_SLUGS=" panel www api admin console mail app status web "
 need_slug() {
   [[ "${1:-}" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "slug inválido '${1:-}': minúsculas, números y guiones, 2-31 caracteres"
   [[ "$RESERVED_SLUGS" != *" $1 "* ]] || die "'$1' está reservado"
@@ -64,6 +65,8 @@ proj() {
   local s="$1"; shift; load_core
   docker compose -f "$(pdir "$s")/compose.yml" --env-file "$CORE_ENV" --env-file "$(pdir "$s")/.env" "$@"
 }
+# shellcheck source=apps.sh
+. "$MPDIR/apps.sh"
 pg() { docker exec -i -e PGOPTIONS='-c client_min_messages=warning' insforge-mp-postgres-1 psql -v ON_ERROR_STOP=1 -U postgres -q "$@"; }
 slugs() { [[ -d "$MP_HOME/projects" ]] && find "$MP_HOME/projects" -mindepth 2 -maxdepth 2 -name .env -printf '%h\n' | xargs -rn1 basename | sort; }
 
@@ -112,6 +115,7 @@ EOF
   ensure_var MP_REPO "$REPO"
   ensure_var MP_UID "$(id -u)"
   ensure_var MP_DOCKER_GID "$(stat -c %g /var/run/docker.sock)"
+  ensure_var APPS_HOME "$APPS_HOME"
   load_core
   write_caddyfile
   core up -d --build --remove-orphans
@@ -259,6 +263,7 @@ write_caddyfile() {
       echo "  reverse_proxy $s-api:7130"
       echo "}"
     done
+    write_app_blocks
     if [[ $n -eq 0 ]]; then
       echo ":${HTTP_PORT:-80} {"
       echo "  respond \"insforge-mp: sin proyectos\" 404"
@@ -347,5 +352,6 @@ case "${1:-}" in
   destroy) cmd_destroy "${2:-}" ;;
   panel)   cmd_panel ;;
   panel-password) cmd_panel_password ;;
-  *) sed -n '2,26p' "$0"; exit 1 ;;
+  app)     shift; cmd_app "$@" ;;
+  *) sed -n '2,27p' "$0"; exit 1 ;;
 esac

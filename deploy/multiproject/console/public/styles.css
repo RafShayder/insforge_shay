@@ -113,3 +113,10 @@ label { display: block; margin-bottom: 14px; color: var(--muted); font-size: 13p
 .busy { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); display: grid; place-content: center; justify-items: center; gap: 14px; z-index: 40; }
 .spinner { width: 34px; height: 34px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* webs */
+.webs-head { margin-top: 36px; }
+.link { color: var(--accent); }
+.link:hover { text-decoration: underline; }
+.dialog.wide { width: min(1000px, 94vw); }
+code { font-size: 12px; }

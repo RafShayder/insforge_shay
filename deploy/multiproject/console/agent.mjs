@@ -19,7 +19,10 @@ const PORT = 9100;
 
 const SLUG_RE = /^[a-z][a-z0-9-]{1,30}$/;
 const BACKUP_RE = /^\d{8}-\d{6}$/;
-const RESERVED = new Set(['panel', 'www', 'api', 'admin', 'console', 'mail', 'app', 'status']);
+const RESERVED = new Set(['panel', 'www', 'api', 'admin', 'console', 'mail', 'app', 'status', 'web']);
+const APPS_HOME = process.env.APPS_HOME || '/srv/insforge-apps';
+const MP_DOMAIN = process.env.MP_DOMAIN || '';
+const HTTP_PORT = process.env.HTTP_PORT || '80';
 
 function must(name) {
   const v = process.env[name];
@@ -320,6 +323,73 @@ route('GET', /^\/projects\/([^/]+)\/backups\/([^/]+)\/download$/, async ([slug, 
   requireProject(slug);
   const f = backupFiles(slug, id);
   return { __file: f.dump, __name: `${slug}-${id}.dump` };
+});
+
+// ------------------------------------------------------------ web apps
+// Read-only view of `insforge-mp app` (deploys go over SSH, not the panel).
+function readKv(file) {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
+      if (m) out[m[1]] = m[2];
+    }
+  } catch {
+    return null;
+  }
+  return out;
+}
+
+function appUrl(name) {
+  return MP_DOMAIN ? `https://${name}.web.${MP_DOMAIN}` : `http://${name}.web.localhost:${HTTP_PORT}`;
+}
+
+function listApps() {
+  if (!fs.existsSync(APPS_HOME)) return [];
+  return fs
+    .readdirSync(APPS_HOME)
+    .filter((n) => SLUG_RE.test(n))
+    .map((n) => [n, readKv(path.join(APPS_HOME, n, 'app.env'))])
+    .filter(([, meta]) => meta)
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
+// Node apps listen on the host; only the proxy can reach them.
+async function probe(port) {
+  if (!/^\d{4}$/.test(String(port))) return false;
+  const r = await run('docker', ['exec', 'insforge-mp-proxy-1', 'wget', '-q', '-S', '-O', '/dev/null', '-T', '3',
+    `http://host.docker.internal:${port}/`], { timeout: 8000 });
+  return /HTTP\/\d/.test(r.stdout + r.stderr);
+}
+
+async function appSummary(name, m) {
+  let release = null;
+  try {
+    release = path.basename(fs.readlinkSync(path.join(APPS_HOME, name, 'current')));
+  } catch {}
+  let state = release ? 'running' : 'missing';
+  if (release && m.KIND === 'node') state = (await probe(m.PORT)) ? 'running' : 'exited';
+  return {
+    name, kind: m.KIND, url: appUrl(name), port: m.PORT || null, project: m.PROJECT || null,
+    release, deployedAt: m.DEPLOYED || null, createdAt: m.CREATED || null, state,
+  };
+}
+
+route('GET', /^\/apps$/, async () => Promise.all(listApps().map(([n, m]) => appSummary(n, m))));
+
+route('GET', /^\/apps\/([^/]+)\/logs$/, async ([name], _b, url) => {
+  const m = SLUG_RE.test(name || '') ? readKv(path.join(APPS_HOME, name, 'app.env')) : null;
+  if (!m) throw httpError(404, 'Web no encontrada');
+  if (m.KIND !== 'node') return { logs: 'Web estática: no tiene logs de proceso.' };
+  const n = Math.min(Math.max(parseInt(url.searchParams.get('tail') || '300', 10) || 300, 10), 2000);
+  const tail = (f) => {
+    try {
+      return fs.readFileSync(path.join(APPS_HOME, name, 'logs', f), 'utf8').split('\n').slice(-n).join('\n');
+    } catch {
+      return '';
+    }
+  };
+  return { logs: `==> salida\n${tail('out.log')}\n==> errores\n${tail('err.log')}`.slice(-400_000) };
 });
 
 function authorized(req) {

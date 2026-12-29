@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Prepare the server to host web apps (insforge-mp app ...). Idempotent.
+# Run as a sudo-capable user:  sudo -E deploy/multiproject/apps-setup.sh
+#   - Node.js 22 LTS (NodeSource) + pm2 + corepack (pnpm/yarn)
+#   - system user `insforge-apps` (no login, no sudo, no docker) that owns and
+#     runs every app; pm2 starts at boot as that user
+#   - APPS_HOME (default /srv/insforge-apps)
+#   - firewall: ports 4001-4999 reachable ONLY from Docker networks (the
+#     proxy); the internet still only sees 22/80/443
+#   - /usr/local/bin/insforge-mp, so `ssh server insforge-mp ...` works
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "corre con sudo" >&2; exit 1; }
+TARGET_USER="${SUDO_USER:-ubuntu}"
+APPS_HOME="${APPS_HOME:-/srv/insforge-apps}"
+APPS_USER=insforge-apps
+APPS_USER_HOME=/var/lib/insforge-apps
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export DEBIAN_FRONTEND=noninteractive
+
+echo "== Node.js 22"
+if ! command -v node >/dev/null || [[ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]]; then
+  apt-get update -q
+  apt-get install -yq ca-certificates curl gnupg
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+    > /etc/apt/sources.list.d/nodesource.list
+  apt-get update -q
+  apt-get install -yq nodejs
+fi
+command -v pm2 >/dev/null || npm install -g pm2@latest --no-audit --no-fund >/dev/null
+corepack enable || true
+node -v; echo "pm2 $(pm2 -v)"
+
+echo "== Usuario $APPS_USER"
+id "$APPS_USER" >/dev/null 2>&1 || useradd --system --create-home --home-dir "$APPS_USER_HOME" --shell /usr/sbin/nologin "$APPS_USER"
+chmod 750 "$APPS_USER_HOME"
+# The admin user runs builds/pm2 as insforge-apps (never the reverse).
+echo "$TARGET_USER ALL=($APPS_USER) NOPASSWD: ALL" > /etc/sudoers.d/insforge-apps
+chmod 440 /etc/sudoers.d/insforge-apps
+visudo -cf /etc/sudoers.d/insforge-apps >/dev/null
+
+echo "== Carpeta $APPS_HOME"
+install -d -m 755 -o "$APPS_USER" -g "$APPS_USER" "$APPS_HOME"
+
+echo "== pm2 al arranque"
+asapp() { sudo -u "$APPS_USER" -H env PM2_HOME="$APPS_USER_HOME/.pm2" "$@"; }
+pm2 startup systemd -u "$APPS_USER" --hp "$APPS_USER_HOME" >/dev/null
+systemctl enable "pm2-$APPS_USER" >/dev/null 2>&1 || true
+asapp pm2 ping >/dev/null
+if ! asapp pm2 jlist 2>/dev/null | grep -q pm2-logrotate; then
+  asapp pm2 install pm2-logrotate >/dev/null 2>&1 || echo "aviso: no se pudo instalar pm2-logrotate"
+  asapp pm2 set pm2-logrotate:max_size 10M >/dev/null 2>&1 || true
+  asapp pm2 set pm2-logrotate:retain 5 >/dev/null 2>&1 || true
+fi
+asapp pm2 save --force >/dev/null
+
+echo "== Firewall: 4001-4999 solo desde redes Docker"
+apt-get install -yq iptables-persistent netfilter-persistent >/dev/null
+for net in 172.16.0.0/12 192.168.0.0/16; do
+  iptables -C INPUT -s "$net" -p tcp --dport 4001:4999 -j ACCEPT 2>/dev/null \
+    || iptables -I INPUT 1 -s "$net" -p tcp --dport 4001:4999 -j ACCEPT
+done
+netfilter-persistent save >/dev/null
+
+echo "== Comando insforge-mp"
+ln -sfn "$HERE/insforge-mp" /usr/local/bin/insforge-mp
+
+echo "Listo. Ahora, como $TARGET_USER: insforge-mp init   (monta $APPS_HOME en el proxy)"

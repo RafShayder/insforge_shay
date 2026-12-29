@@ -38,6 +38,14 @@
     </div>
     <div id="project-grid" class="grid"></div>
     <p id="projects-empty" class="empty" hidden>Todavía no hay proyectos. Crea el primero.</p>
+    <div class="page-head webs-head">
+      <div>
+        <h1>Webs</h1>
+        <p class="muted">Aplicaciones publicadas en <code>&lt;nombre&gt;.web.&lt;dominio&gt;</code>. Se despliegan por SSH con <code>deploy-app.sh</code> (o <code>insforge-mp app</code> en el servidor).</p>
+      </div>
+    </div>
+    <table id="apps-table" class="table"></table>
+    <p id="apps-empty" class="empty" hidden>Todavía no hay webs publicadas.</p>
     <details class="core">
       <summary>Servicios compartidos</summary>
       <table id="core-table" class="table"></table>
@@ -130,6 +138,12 @@
         <button type="submit" id="new-submit" class="primary">Crear</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Web app logs -->
+  <dialog id="dlg-applogs" class="dialog wide">
+    <div class="row"><h3 id="applogs-title"></h3><div class="spacer"></div><button id="applogs-close" class="ghost">Cerrar</button></div>
+    <pre id="applogs" class="code logs"></pre>
   </dialog>
 
   <!-- Confirm dialog -->

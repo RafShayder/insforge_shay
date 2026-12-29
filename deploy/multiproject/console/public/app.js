@@ -137,6 +137,7 @@ async function loadProjects() {
     })
   );
   $('#projects-empty').hidden = list.length > 0;
+  loadApps();
   api('GET', '/api/core')
     .then((core) => {
       $('#core-table').replaceChildren(
@@ -146,6 +147,47 @@ async function loadProjects() {
     })
     .catch(() => {});
 }
+
+const APP_STATE = { running: 'activa', exited: 'caída', missing: 'sin deploy' };
+async function loadApps() {
+  let list;
+  try {
+    list = await api('GET', '/api/apps');
+  } catch (e) {
+    return toast(e.message, true);
+  }
+  $('#apps-empty').hidden = list.length > 0;
+  $('#apps-table').hidden = list.length === 0;
+  $('#apps-table').replaceChildren(
+    el('tr', {}, ...['Web', 'Link', 'Tipo', 'Proyecto', 'Estado', 'Último deploy', ''].map((h) => el('th', {}, h))),
+    ...list.map((a) =>
+      el(
+        'tr',
+        {},
+        el('td', {}, a.name),
+        el('td', {}, el('a', { href: a.url, target: '_blank', rel: 'noopener', class: 'link' }, a.url.replace(/^https?:\/\//, ''), ' ↗')),
+        el('td', {}, a.kind === 'node' ? `node :${a.port}` : 'estática'),
+        el('td', {}, a.project ? el('a', { href: `#/p/${a.project}`, class: 'link' }, a.project) : '—'),
+        el('td', {}, el('span', { class: `badge ${a.state}` }, APP_STATE[a.state] || a.state)),
+        el('td', {}, fmtDate(a.deployedAt)),
+        el('td', { class: 'actions' }, a.kind === 'node' ? el('button', { class: 'ghost', onclick: () => showAppLogs(a.name) }, 'Logs') : '')
+      )
+    )
+  );
+}
+
+async function showAppLogs(name) {
+  $('#applogs-title').textContent = `Logs de ${name}`;
+  $('#applogs').textContent = 'Cargando…';
+  $('#dlg-applogs').showModal();
+  try {
+    $('#applogs').textContent = (await api('GET', `/api/apps/${name}/logs?tail=400`)).logs || '(vacío)';
+    $('#applogs').scrollTop = $('#applogs').scrollHeight;
+  } catch (e) {
+    $('#applogs').textContent = e.message;
+  }
+}
+$('#applogs-close').addEventListener('click', () => $('#dlg-applogs').close());
 
 // ------------------------------------------------------------------ project
 async function openProject(slug, tab) {
