@@ -270,6 +270,22 @@ app_deploy() {
   asapp tar -xzf - -C "$r" --no-same-owner --no-same-permissions < "$APP_TMP" \
     || { asapp rm -rf "$r"; die "no pude descomprimir el paquete (¿es tar.gz?)"; }
   rm -f "$APP_TMP"
+  # deploy-app.sh --env-file: variables travel inside the package (never on a
+  # command line); they are saved in shared/user.env before the build.
+  if [[ -f "$r/.insforge-deploy.env" ]]; then
+    local cur new
+    cur="$(asapp cat "$d/shared/user.env")"
+    new="$(asapp cat "$r/.insforge-deploy.env" | tr -d '\r' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' || true)"
+    asapp rm -f "$r/.insforge-deploy.env"
+    local k n=0
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      k="${line%%=*}"
+      cur="$(printf '%s\n' "$cur" | grep -vE "^$k=" || true)"$'\n'"$line"; n=$((n + 1))
+    done <<< "$new"
+    printf '%s\n' "$cur" | sed '/^$/d' | app_write "$d/shared/user.env" 600
+    echo "→ $n variable(s) guardadas desde --env-file"
+  fi
   # Vite, Next, CRA and Astro read this file at build time.
   merged_env "$a" | app_write "$r/.env.production.local" 600
 

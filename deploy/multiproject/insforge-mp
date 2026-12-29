@@ -20,6 +20,8 @@
 #   insforge-mp panel                web panel URL and owner login
 #   insforge-mp panel-password       generate a new panel password
 #   insforge-mp app ...              web apps at https://<app>.web.<domain> (see: insforge-mp app)
+#   insforge-mp agent-key add <file.pub> [nombre]   SSH key for AI agents, limited to safe commands
+#   insforge-mp agent-key list|remove <nombre>
 #
 # Settings (environment, saved by `init` into MP_HOME/core.env):
 #   MP_HOME     data folder (default ~/insforge-mp)
@@ -67,6 +69,8 @@ proj() {
 }
 # shellcheck source=apps.sh
 . "$MPDIR/apps.sh"
+# shellcheck source=gateway.sh
+. "$MPDIR/gateway.sh"
 pg() { docker exec -i -e PGOPTIONS='-c client_min_messages=warning' insforge-mp-postgres-1 psql -v ON_ERROR_STOP=1 -U postgres -q "$@"; }
 slugs() { [[ -d "$MP_HOME/projects" ]] && find "$MP_HOME/projects" -mindepth 2 -maxdepth 2 -name .env -printf '%h\n' | xargs -rn1 basename | sort; }
 
@@ -360,5 +364,8 @@ case "${1:-}" in
   panel)   cmd_panel ;;
   panel-password) cmd_panel_password ;;
   app)     shift; cmd_app "$@" ;;
-  *) sed -n '2,27p' "$0"; exit 1 ;;
+  gw)      cmd_gw "${2:-}" ;;
+  gateway) cmd_gateway ;;
+  agent-key) shift; cmd_agent_key "$@" ;;
+  *) sed -n '2,29p' "$0"; exit 1 ;;
 esac
