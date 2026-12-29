@@ -16,21 +16,24 @@ APPS_USER=insforge-apps
 APPS_USER_HOME=/var/lib/insforge-apps
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 export DEBIAN_FRONTEND=noninteractive
+# sudo -E keeps the caller's HOME: never let root's pm2 write there.
+export HOME=/root PM2_HOME=/root/.pm2
+apt() { apt-get -o DPkg::Lock::Timeout=600 "$@"; }
 
 echo "== Node.js 22"
 if ! command -v node >/dev/null || [[ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]]; then
-  apt-get update -q
-  apt-get install -yq ca-certificates curl gnupg
+  apt update -q
+  apt install -yq ca-certificates curl gnupg
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
-  apt-get update -q
-  apt-get install -yq nodejs
+  apt update -q
+  apt install -yq nodejs
 fi
 command -v pm2 >/dev/null || npm install -g pm2@latest --no-audit --no-fund >/dev/null
 corepack enable || true
-node -v; echo "pm2 $(pm2 -v)"
+echo "node $(node -v), pm2 $(node -p "require('$(npm root -g)/pm2/package.json').version")"
 
 echo "== Usuario $APPS_USER"
 id "$APPS_USER" >/dev/null 2>&1 || useradd --system --create-home --home-dir "$APPS_USER_HOME" --shell /usr/sbin/nologin "$APPS_USER"
@@ -56,7 +59,7 @@ fi
 asapp pm2 save --force >/dev/null
 
 echo "== Firewall: 4001-4999 solo desde redes Docker"
-apt-get install -yq iptables-persistent netfilter-persistent >/dev/null
+dpkg -s netfilter-persistent >/dev/null 2>&1 || apt install -yq iptables-persistent netfilter-persistent >/dev/null
 for net in 172.16.0.0/12 192.168.0.0/16; do
   iptables -C INPUT -s "$net" -p tcp --dport 4001:4999 -j ACCEPT 2>/dev/null \
     || iptables -I INPUT 1 -s "$net" -p tcp --dport 4001:4999 -j ACCEPT
