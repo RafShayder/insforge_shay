@@ -125,6 +125,22 @@ Eliminar en el panel pide dos pasos: un resumen de lo que se borra (con casillas
 Al eliminar un proyecto se puede borrar también sus webs (marcado por defecto) y sus respaldos (desmarcado;
 si no, expiran a los 14 días).
 
+## Agentes de IA (llave restringida)
+
+Los agentes usan `insforge-client.sh` (en la skill se llama `insforge`) con una llave propia,
+instalada con un comando forzado. Solo pueden ejecutar `list`, `new`, `keys`, `backup` y
+`app list|info|logs|env|restart|start|stop|rollback|deploy`. No tienen shell, `scp`, túneles,
+borrados ni restauraciones. Cada llamada queda en `~/insforge-mp/gateway.log`.
+
+```bash
+insforge-mp agent-key add agentes.pub claude     # en el servidor
+insforge-mp agent-key list | remove claude
+insforge-client.sh link clinica                  # en tu equipo: enlaza el CLI de InsForge en un paso
+insforge-client.sh deploy clinica-web . --kind node --project clinica --env-file .env.production
+```
+
+Las migraciones, funciones y el storage no usan SSH: van con `npx @insforge/cli` por HTTPS.
+
 ## Actualizar desde InsForge oficial
 
 ```bash
