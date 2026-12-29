@@ -74,6 +74,8 @@ install -d -m 700 -o "$TARGET_USER" -g "$TARGET_USER" "$MP_HOME_DIR" \
 cat > /etc/systemd/system/insforge-mp-apps.service <<UNIT
 [Unit]
 Description=insforge-mp: web app requests from the panel
+# Requests can come in bursts; the script validates every one of them.
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 User=$TARGET_USER
@@ -83,13 +85,16 @@ UNIT
 cat > /etc/systemd/system/insforge-mp-apps.path <<UNIT
 [Unit]
 Description=insforge-mp: watch panel requests
+StartLimitIntervalSec=0
 [Path]
 DirectoryNotEmpty=$MP_HOME_DIR/app-requests
 [Install]
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now insforge-mp-apps.path >/dev/null 2>&1
+systemctl reset-failed insforge-mp-apps.service insforge-mp-apps.path >/dev/null 2>&1 || true
+systemctl enable insforge-mp-apps.path >/dev/null 2>&1
+systemctl restart insforge-mp-apps.path
 
 echo "== Comando insforge-mp"
 ln -sfn "$HERE/insforge-mp" /usr/local/bin/insforge-mp
