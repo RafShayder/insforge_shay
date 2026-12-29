@@ -79,6 +79,45 @@ Enlazar un repo con el CLI oficial:
 npx -y @insforge/cli link --api-base-url https://clinica.144-22-52-87.sslip.io --api-key <API key> -y
 ```
 
+## Webs (frontends y apps Node)
+
+Cada web se publica en `https://<nombre>.web.<MP_DOMAIN>`, con HTTPS automático.
+`apps-setup.sh` prepara el servidor; `server-setup.sh` ya lo llama.
+
+- **static** (Vite, React, Astro…): se compila en el servidor y Caddy sirve la carpeta de salida.
+  Las rutas desconocidas van a `index.html` (SPA), salvo con `--no-spa`.
+- **node** (Next.js, Express, Nuxt SSR…): se compila y la ejecuta pm2 en un puerto privado
+  (4001-4999). La app debe escuchar en `process.env.PORT`. Esos puertos solo los alcanza el
+  proxy; desde internet siguen visibles solo 22, 80 y 443.
+
+Todo vive en `/srv/insforge-apps/<nombre>/`, es del usuario `insforge-apps` (sin sudo ni Docker)
+y se guardan los últimos 3 releases. Si una app node no arranca, el deploy vuelve solo al release anterior.
+
+Desde tu equipo (Linux, macOS, WSL o Git Bash):
+
+```bash
+export INSFORGE_SERVER=ubuntu@144.22.52.87 INSFORGE_SSH_KEY=~/.ssh/oracle.key
+deploy-app.sh tienda ./tienda --kind static --project tienda     # inyecta URL + anon key del proyecto
+deploy-app.sh tienda-api ./api --kind node --project tienda --server-key
+deploy-app.sh landing --prebuilt ./dist --kind static            # sube solo lo ya compilado
+```
+
+Nunca se suben `node_modules`, `.git`, `.env*`, `.insforge` (tiene la API key de admin) ni las
+carpetas de build. Con `--project` se escriben `INSFORGE_URL` e `INSFORGE_ANON_KEY` con los prefijos
+`VITE_`, `NEXT_PUBLIC_`, `PUBLIC_`, `REACT_APP_` y `EXPO_PUBLIC_`. `--server-key` añade
+`INSFORGE_API_KEY`, sin prefijo.
+
+En el servidor:
+
+```bash
+insforge-mp app list
+insforge-mp app env tienda set STRIPE_KEY=sk_...   # node: aplicar con 'app restart'
+insforge-mp app logs|restart|stop|rollback|info tienda
+insforge-mp app remove tienda
+```
+
+El panel muestra las webs con su link, estado y logs (solo lectura; los deploys van por SSH).
+
 ## Actualizar desde InsForge oficial
 
 ```bash
