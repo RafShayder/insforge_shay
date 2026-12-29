@@ -116,7 +116,14 @@ insforge-mp app logs|restart|stop|rollback|info tienda
 insforge-mp app remove tienda
 ```
 
-El panel muestra las webs con su link, estado y logs (solo lectura; los deploys van por SSH).
+El panel muestra las webs con su link, estado y logs, y permite reiniciarlas, detenerlas o eliminarlas
+(los deploys van por SSH). El agente del panel no tiene permisos sobre pm2 ni sobre `/srv/insforge-apps`:
+deja una solicitud en `~/insforge-mp/app-requests/`, y `insforge-mp-apps.path` (systemd) la ejecuta en el
+host. Solo acepta `remove|restart|stop` con un nombre válido y deja registro en `~/insforge-mp/app-requests.log`.
+
+Eliminar en el panel pide dos pasos: un resumen de lo que se borra (con casillas) y escribir el nombre exacto.
+Al eliminar un proyecto se puede borrar también sus webs (marcado por defecto) y sus respaldos (desmarcado;
+si no, expiran a los 14 días).
 
 ## Actualizar desde InsForge oficial
 
