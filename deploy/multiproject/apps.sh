@@ -169,6 +169,7 @@ insforge-mp app deploy <nombre> [opciones] < codigo.tar.gz
     --no-build           no compilar (código ya compilado)
     --no-spa             static: no redirigir rutas desconocidas a index.html
     --memory 512M        node: pm2 reinicia la app si pasa de esto
+    --force              reemplazar una web que pertenece a otro proyecto
 insforge-mp app list
 insforge-mp app info|logs|restart|stop|start|rollback <nombre>
 insforge-mp app env <nombre> [set K=V ...|unset K ...]
@@ -197,7 +198,7 @@ cmd_app() {
 app_deploy() {
   local a="${1:-}"; shift || true
   need_app "$a"; apps_ready
-  local kind="" project="" out="" start="" build="" nobuild=0 spa="" mem="" serverkey=""
+  local kind="" project="" out="" start="" build="" nobuild=0 spa="" mem="" serverkey="" force=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --kind) kind="${2:-}"; shift 2 ;;
@@ -209,6 +210,7 @@ app_deploy() {
       --no-build) nobuild=1; shift ;;
       --no-spa) spa=0; shift ;;
       --memory) mem="${2:-}"; shift 2 ;;
+      --force) force=1; shift ;;
       *) die "opción desconocida: $1" ;;
     esac
   done
@@ -219,6 +221,10 @@ app_deploy() {
 
   local d; d="$(adir "$a")"
   local first=0
+  # Never let a deploy for one project silently replace another project's web.
+  if app_exists "$a" && [[ -n "$project" && -n "$(aget "$a" PROJECT)" && "$project" != "$(aget "$a" PROJECT)" && $force == 0 ]]; then
+    die "la web '$a' ya existe y es del proyecto '$(aget "$a" PROJECT)'. Usa otro nombre, o --force para reemplazarla"
+  fi
   if ! app_exists "$a"; then
     [[ "$kind" == static || "$kind" == node ]] || die "primer deploy de '$a': indica --kind static o --kind node"
     first=1
@@ -254,7 +260,11 @@ app_deploy() {
   local r="$d/releases/$rel"
   echo "→ recibiendo código ($a, $kind)"
   asapp mkdir -p "$r"
-  APP_TMP="$(mktemp)"; trap 'rm -f "$APP_TMP"' EXIT
+  APP_TMP="$(mktemp)"; APP_NAME="$a"; APP_PARTIAL="$r"; APP_PREV="$(current_release "$a")"; APP_SWITCHED=0
+  # If the client disconnects or the deploy is killed half-way, leave no
+  # half-built release behind and keep the previous version online.
+  trap app_abort EXIT
+  trap 'exit 130' HUP INT TERM PIPE
   head -c $((APP_MAX_UPLOAD + 1)) > "$APP_TMP"
   [[ $(stat -c %s "$APP_TMP") -le $APP_MAX_UPLOAD ]] || { asapp rm -rf "$r"; die "el paquete pasa de $((APP_MAX_UPLOAD / 1048576)) MB"; }
   asapp tar -xzf - -C "$r" --no-same-owner --no-same-permissions < "$APP_TMP" \
@@ -300,7 +310,7 @@ app_deploy() {
 
   # 4. switch
   local prev; prev="$(current_release "$a")"
-  set_current "$a" "$rel"
+  set_current "$a" "$rel"; APP_SWITCHED=1
   if [[ "$kind" == node ]]; then
     echo "→ arrancando con pm2 en el puerto $(aget "$a" PORT)"
     pm2_reload "$a"
@@ -308,7 +318,7 @@ app_deploy() {
       echo "La app no respondió en el puerto $(aget "$a" PORT). Últimos logs:" >&2
       tail -n 30 "$d/logs/err.log" "$d/logs/out.log" >&2 2>/dev/null || true
       if [[ -n "$prev" ]]; then
-        set_current "$a" "$prev"; pm2_reload "$a"; asapp rm -rf "$r"
+        set_current "$a" "$prev"; pm2_reload "$a"; asapp rm -rf "$r"; APP_PARTIAL=""
         die "deploy revertido a $prev. Revisa que la app escuche en process.env.PORT"
       fi
       die "revisa que la app escuche en process.env.PORT (y en 0.0.0.0)"
@@ -316,6 +326,7 @@ app_deploy() {
   fi
   aset "$a" RELEASE "$rel"
   aset "$a" DEPLOYED "$(date -Iseconds)"
+  APP_PARTIAL=""
 
   # 5. proxy + cleanup
   cmd_proxy >/dev/null
@@ -325,6 +336,19 @@ app_deploy() {
   echo "Publicada: $(app_url "$a")"
   [[ $first == 1 && -n "${MP_DOMAIN:-}" ]] && echo "(la primera visita puede tardar unos segundos mientras se emite el certificado HTTPS)"
   return 0
+}
+
+app_abort() {
+  local rc=$?
+  rm -f "${APP_TMP:-}"
+  if [[ -n "${APP_PARTIAL:-}" ]]; then
+    if [[ "${APP_SWITCHED:-0}" == 1 && -n "${APP_PREV:-}" ]]; then
+      set_current "$APP_NAME" "$APP_PREV" || true
+      [[ "$(aget "$APP_NAME" KIND)" == node ]] && { pm2_reload "$APP_NAME" || true; }
+    fi
+    asapp rm -rf "$APP_PARTIAL" || true
+  fi
+  exit $rc
 }
 
 app_list() {

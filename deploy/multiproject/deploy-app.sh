@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "${INSFORGE_SERVER:-}" ]] || die "define INSFORGE_SERVER=usuario@servidor"
-ssh_opts=(-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30)
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new)
 [[ -n "${INSFORGE_SSH_KEY:-}" ]] && ssh_opts+=(-i "$INSFORGE_SSH_KEY")
 
 if [[ -n "$prebuilt" ]]; then
