@@ -93,7 +93,7 @@ link_project() { # app slug server_key(0/1)
       echo "${p}INSFORGE_BASE_URL=$url"
       echo "${p}INSFORGE_ANON_KEY=$anon"
     done
-    [[ "$withkey" == 1 ]] && echo "INSFORGE_API_KEY=$key"
+    if [[ "$withkey" == 1 ]]; then echo "INSFORGE_API_KEY=$key"; fi
   } | app_write "$(adir "$a")/shared/insforge.env" 600
   aset "$a" PROJECT "$s"
   aset "$a" SERVER_KEY "$withkey"
@@ -390,7 +390,7 @@ app_env() {
     "")
       echo "# Variables propias (shared/user.env):"
       asapp cat "$f" | sed -E 's/=(.{0,4}).*/=\1…/'
-      [[ -n "$(aget "$a" PROJECT)" ]] && echo "# + URL y anon key del proyecto '$(aget "$a" PROJECT)'"
+      if [[ -n "$(aget "$a" PROJECT)" ]]; then echo "# + URL y anon key del proyecto '$(aget "$a" PROJECT)'"; fi
       ;;
     set|unset)
       local cur; cur="$(asapp cat "$f")"
