@@ -307,7 +307,7 @@ app_deploy() {
       echo "La app no respondió en el puerto $(aget "$a" PORT). Últimos logs:" >&2
       tail -n 30 "$d/logs/err.log" "$d/logs/out.log" >&2 2>/dev/null || true
       if [[ -n "$prev" ]]; then
-        set_current "$a" "$prev"; pm2_reload "$a"
+        set_current "$a" "$prev"; pm2_reload "$a"; asapp rm -rf "$r"
         die "deploy revertido a $prev. Revisa que la app escuche en process.env.PORT"
       fi
       die "revisa que la app escuche en process.env.PORT (y en 0.0.0.0)"
